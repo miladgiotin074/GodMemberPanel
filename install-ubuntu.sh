@@ -252,23 +252,17 @@ EOF
   (cd apps/web && node ../../node_modules/next/dist/bin/next build)
 }
 
-setup_nginx() {
-  local domain="$1"
-  log "Configuring Nginx reverse proxy for ${domain}..."
-  cat > "/etc/nginx/sites-available/${APP_NAME}" <<EOF
-server {
-    listen 80;
-    server_name ${domain};
-
+nginx_proxy_locations() {
+  cat <<'EOF'
     client_max_body_size 32m;
 
     location /api/ {
         proxy_pass http://127.0.0.1:4000/api/;
         proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -280,23 +274,84 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3000/;
         proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
     }
-}
 EOF
-  ln -sfn "/etc/nginx/sites-available/${APP_NAME}" "/etc/nginx/sites-enabled/${APP_NAME}"
-  rm -f /etc/nginx/sites-enabled/default
+}
+
+reload_nginx() {
   if nginx -t; then
     systemctl enable nginx || true
     systemctl reload nginx || systemctl restart nginx || warn "Nginx did not reload. Port 80 may belong to another program."
   else
     warn "Nginx config test failed. The app can still run on ports 3000 and 4000."
   fi
+}
+
+setup_nginx() {
+  local domain="$1"
+  local cert="/etc/letsencrypt/live/${domain}/fullchain.pem"
+  local key="/etc/letsencrypt/live/${domain}/privkey.pem"
+  log "Configuring Nginx reverse proxy for ${domain}..."
+
+  if [[ ! -f "$cert" && "${PUBLIC_WEB_URL:-}" == https://* ]]; then
+    log "HTTPS certificate missing. Requesting one with certbot..."
+    apt-get install -y certbot python3-certbot-nginx
+    # Temporary HTTP site so certbot can validate the domain.
+    cat > "/etc/nginx/sites-available/${APP_NAME}" <<EOF
+server {
+    listen 80;
+    server_name ${domain};
+$(nginx_proxy_locations)
+}
+EOF
+    ln -sfn "/etc/nginx/sites-available/${APP_NAME}" "/etc/nginx/sites-enabled/${APP_NAME}"
+    rm -f /etc/nginx/sites-enabled/default
+    reload_nginx
+    certbot --nginx -d "$domain" --non-interactive --agree-tos --register-unsafely-without-email --redirect \
+      || warn "Certbot failed. The Mini App stays down until HTTPS works for ${domain}."
+  fi
+
+  if [[ -f "$cert" && -f "$key" ]]; then
+    local ssl_opts="ssl_protocols TLSv1.2 TLSv1.3;"
+    [[ -f /etc/letsencrypt/options-ssl-nginx.conf ]] && ssl_opts="include /etc/letsencrypt/options-ssl-nginx.conf;"
+    cat > "/etc/nginx/sites-available/${APP_NAME}" <<EOF
+server {
+    listen 80;
+    server_name ${domain};
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name ${domain};
+    ssl_certificate ${cert};
+    ssl_certificate_key ${key};
+    ${ssl_opts}
+
+$(nginx_proxy_locations)
+}
+EOF
+    log "HTTPS is configured for ${domain}"
+  else
+    cat > "/etc/nginx/sites-available/${APP_NAME}" <<EOF
+server {
+    listen 80;
+    server_name ${domain};
+$(nginx_proxy_locations)
+}
+EOF
+    warn "No TLS certificate. Telegram Mini App needs https://${domain}"
+  fi
+
+  ln -sfn "/etc/nginx/sites-available/${APP_NAME}" "/etc/nginx/sites-enabled/${APP_NAME}"
+  rm -f /etc/nginx/sites-enabled/default
+  reload_nginx
 }
 
 setup_pm2() {
@@ -314,7 +369,7 @@ setup_pm2() {
   pm2 start "$APP_DIR/apps/worker/dist/index.js" --name gmp-worker --cwd "$APP_DIR/apps/worker"
   pm2 start "$APP_DIR/node_modules/next/dist/bin/next" --name gmp-web --cwd "$APP_DIR/apps/web" -- start -H 127.0.0.1 -p 3000
   pm2 save
-  pm2 startup systemd -u root --hp /root | tail -n 1 | bash || true
+  pm2 startup systemd -u root --hp /root | sed -n 's/^\$ //p' | bash || true
   sleep 3
   echo -n "API  :4000/health -> "
   curl -sS -m 5 http://127.0.0.1:4000/health || echo FAIL
@@ -343,7 +398,7 @@ ${GREEN}========================================${NC}
 
  Next:
    1) Point DNS A record of ${DOMAIN} to this server
-   2) (Optional TLS)  apt install -y certbot python3-certbot-nginx && certbot --nginx -d ${DOMAIN}
+   2) Mini App requires HTTPS. Re-run this script if https://${DOMAIN} does not open
    3) In BotFather set Mini App URL to ${PUBLIC_WEB_URL}
    4) Ensure SOCKS5 proxy is listening on ${PROXY_HOST}:${PROXY_PORT}
 ${GREEN}========================================${NC}
@@ -371,7 +426,7 @@ deploy_release() {
 main() {
   need_root
   echo
-  echo "=== GMP installer v6 ==="
+  echo "=== GMP installer v7 ==="
   if [[ -f "$APP_DIR/.env" && -d "$APP_DIR/.git" ]]; then
     echo "=== God Member Panel — update ==="
     echo
