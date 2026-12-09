@@ -1,9 +1,24 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { api } from "@/lib/api";
-import { Badge, Button, Card, Stat } from "@/components/Shell";
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  Empty,
+  faNum,
+  FilterChips,
+  ListSkeleton,
+  Notice,
+  Progress,
+  SectionTitle,
+  Skeleton,
+  Stat,
+  statusLabel,
+} from "@/components/Shell";
 import { useOrderStream } from "@/hooks/useOrderStream";
 
 type OrderDetail = {
@@ -39,27 +54,62 @@ type OrderDetail = {
   inviteStats: Record<string, number>;
 };
 
+type Target = { id: string; value: string; kind: string; status: string };
+
+const targetFilters = [
+  { id: "all", label: "همه" },
+  { id: "PENDING", label: "در انتظار" },
+  { id: "SUCCESS", label: "موفق" },
+  { id: "FAILED", label: "ناموفق" },
+  { id: "PRIVACY", label: "خصوصی" },
+];
+
 export default function OrderDetailPage() {
   const params = useParams<{ id: string }>();
   const id = params.id;
   const [data, setData] = useState<OrderDetail | null>(null);
+  const [targets, setTargets] = useState<Target[]>([]);
+  const [targetFilter, setTargetFilter] = useState("all");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [liveMsg, setLiveMsg] = useState<string | null>(null);
+  const [askCancel, setAskCancel] = useState(false);
+  const filterRef = useRef(targetFilter);
+  filterRef.current = targetFilter;
+  const targetsAt = useRef(0);
+
+  const loadTargets = useCallback(
+    async (status = filterRef.current) => {
+      const query = status !== "all" ? `?status=${status}&take=40` : "?take=40";
+      const res = await api<{ targets: Target[] }>(`/api/orders/${id}/targets${query}`);
+      setTargets(res.targets);
+    },
+    [id],
+  );
 
   const load = useCallback(async () => {
     try {
       const res = await api<OrderDetail>(`/api/orders/${id}`);
       setData(res);
       setError(null);
+      await loadTargets().catch(() => undefined);
     } catch (e) {
       setError(e instanceof Error ? e.message : "error");
     }
-  }, [id]);
+  }, [id, loadTargets]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const skipFilterFetch = useRef(true);
+  useEffect(() => {
+    if (skipFilterFetch.current) {
+      skipFilterFetch.current = false;
+      return;
+    }
+    void loadTargets(targetFilter).catch(() => undefined);
+  }, [targetFilter, loadTargets]);
 
   useOrderStream(
     id,
@@ -80,6 +130,11 @@ export default function OrderDetailPage() {
             }
           : prev,
       );
+      const now = Date.now();
+      if (now - targetsAt.current > 3000) {
+        targetsAt.current = now;
+        void loadTargets().catch(() => undefined);
+      }
     },
     () => void load(),
   );
@@ -88,6 +143,7 @@ export default function OrderDetailPage() {
     setBusy(true);
     try {
       await api(`/api/orders/${id}/${kind}`, { method: "POST" });
+      setAskCancel(false);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "action failed");
@@ -96,108 +152,166 @@ export default function OrderDetailPage() {
     }
   }
 
-  if (error && !data) return <Card className="text-[var(--danger)]">{error}</Card>;
-  if (!data) return <Card className="text-[var(--muted)]">در حال بارگذاری…</Card>;
+  if (!data && !error) {
+    return (
+      <div className="space-y-3 pt-3">
+        <Skeleton className="h-44 rounded-3xl" />
+        <ListSkeleton rows={3} />
+      </div>
+    );
+  }
+  if (error && !data) {
+    return (
+      <div className="pt-3">
+        <Notice tone="danger">{error}</Notice>
+      </div>
+    );
+  }
+  if (!data) return null;
 
-  const o = data.order;
-  const done = o.successCount + o.failedCount + o.skippedCount;
-  const progress = o.totalTargets > 0 ? Math.round((done / o.totalTargets) * 100) : 0;
+  const order = data.order;
+  const done = order.successCount + order.failedCount + order.skippedCount;
+  const progress = order.totalTargets > 0 ? Math.round((done / order.totalTargets) * 100) : 0;
+  const statLine = Object.entries(data.inviteStats)
+    .filter(([, count]) => count > 0)
+    .map(([status, count]) => `${faNum(count)} ${statusLabel[status] || status}`)
+    .join(" · ");
 
   return (
-    <div className="space-y-4">
-      <Card>
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-semibold">{o.title || "سفارش"}</h2>
-              <Badge tone={o.status}>{o.status}</Badge>
+    <div className="space-y-4 pt-3">
+      <Card className="p-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-lg font-semibold">{order.title || "سفارش"}</div>
+            {order.groupTitle && <div className="mt-1 text-sm">{order.groupTitle}</div>}
+            <div className="mt-1 truncate text-[12px] text-[var(--muted)]" dir="ltr">
+              {order.groupLink}
             </div>
-            <div className="mt-1 text-xs text-[var(--muted)] break-all">{o.groupLink}</div>
-            {o.groupTitle && <div className="mt-1 text-sm">{o.groupTitle}</div>}
           </div>
-          <div className="flex flex-wrap gap-2">
-            {(o.status === "RUNNING" || o.status === "QUEUED") && (
-              <Button variant="ghost" disabled={busy} onClick={() => void action("pause")}>
-                توقف
-              </Button>
-            )}
-            {o.status === "PAUSED" && (
-              <Button disabled={busy} onClick={() => void action("resume")}>
-                ادامه
-              </Button>
-            )}
-            {!["COMPLETED", "CANCELLED"].includes(o.status) && (
-              <Button variant="danger" disabled={busy} onClick={() => void action("cancel")}>
-                لغو
-              </Button>
-            )}
+          <Badge tone={order.status}>{order.status}</Badge>
+        </div>
+        <div className="mt-4 flex items-end justify-between">
+          <div className="text-[32px] font-semibold leading-none text-[var(--accent)]">{faNum(progress)}٪</div>
+          <div className="text-[12px] text-[var(--muted)]">
+            {faNum(done)} از {faNum(order.totalTargets)}
           </div>
         </div>
-
-        <div className="mt-4 h-2 overflow-hidden rounded-full bg-[var(--bg)]">
-          <div
-            className="h-full rounded-full bg-gradient-to-l from-[var(--accent)] to-[var(--accent-2)] transition-all duration-500"
-            style={{ width: `${progress}%` }}
-          />
+        <div className="mt-3">
+          <Progress value={progress} />
         </div>
-        <div className="mt-2 flex justify-between text-xs text-[var(--muted)]">
-          <span>{progress}% پیشرفت</span>
-          <span>
-            {done}/{o.totalTargets}
-          </span>
+        {liveMsg && <div className="mt-2 text-[12px] leading-5 text-[var(--accent)]">{liveMsg}</div>}
+        {statLine && <div className="mt-2 text-[11px] leading-5 text-[var(--muted)]">{statLine}</div>}
+        <div className="mt-4 grid grid-cols-2 gap-2">
+          <Stat label="موفق" value={order.successCount} tone="ok" />
+          <Stat label="ناموفق" value={order.failedCount} tone="danger" />
+          <Stat label="اسکیپ" value={order.skippedCount} tone="warn" />
+          <Stat label="کل" value={order.totalTargets} />
         </div>
-        {liveMsg && <div className="mt-2 text-xs text-[var(--accent-2)]">{liveMsg}</div>}
-
-        <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
-          <Stat label="کل" value={o.totalTargets} />
-          <Stat label="موفق" value={o.successCount} tone="ok" />
-          <Stat label="ناموفق" value={o.failedCount} tone="danger" />
-          <Stat label="اسکیپ" value={o.skippedCount} tone="warn" />
-        </div>
-
-        {o.errorMessage && (
-          <div className="mt-3 rounded-xl border border-[var(--warn)]/30 bg-[var(--warn)]/10 p-3 text-sm text-[var(--warn)]">
-            {o.errorMessage}
+        {order.errorMessage && (
+          <div className="mt-3">
+            <Notice tone="warn">{order.errorMessage}</Notice>
           </div>
         )}
+        {error && (
+          <div className="mt-3">
+            <Notice tone="danger">{error}</Notice>
+          </div>
+        )}
+        <div className="mt-4 grid grid-cols-2 gap-2">
+          {(order.status === "RUNNING" || order.status === "QUEUED") && (
+            <Button variant="ghost" disabled={busy} onClick={() => void action("pause")}>
+              توقف
+            </Button>
+          )}
+          {order.status === "PAUSED" && (
+            <Button disabled={busy} onClick={() => void action("resume")}>
+              ادامه
+            </Button>
+          )}
+          {!["COMPLETED", "CANCELLED"].includes(order.status) && (
+            <Button variant="danger" disabled={busy} onClick={() => setAskCancel(true)}>
+              لغو
+            </Button>
+          )}
+        </div>
       </Card>
 
-      <Card>
-        <h3 className="mb-3 font-semibold">اکانت‌های تخصیص‌یافته</h3>
-        <div className="space-y-2">
-          {o.accounts.map((oa) => (
-            <div
-              key={oa.id}
-              className="flex items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--bg-soft)] px-3 py-2 text-sm"
-            >
-              <div>
-                <div>{oa.account.label || oa.account.phone || oa.account.username || oa.account.id}</div>
-                <div className="text-xs text-[var(--muted)]">
-                  دعوت‌ها: {oa.inviteCount}
-                  {oa.skipped ? ` · Skip: ${oa.skipReason}` : ""}
+      <div>
+        <SectionTitle>هدف‌ها</SectionTitle>
+        <FilterChips value={targetFilter} onChange={setTargetFilter} options={targetFilters} />
+        <div className="mt-2">
+          {!targets.length && <Empty title="موردی نیست" hint="با این فیلتر هدفی پیدا نشد" />}
+          {!!targets.length && (
+            <Card>
+              {targets.map((target, i) => (
+                <div
+                  key={target.id}
+                  className={`flex items-center justify-between gap-3 px-4 py-3 ${i > 0 ? "border-t border-[var(--line)]" : ""}`}
+                >
+                  <div className="min-w-0 truncate text-sm" dir="ltr">
+                    {target.value}
+                  </div>
+                  <Badge tone={target.status}>{target.status}</Badge>
                 </div>
-              </div>
-              <Badge tone={oa.skipped ? "DISABLED" : oa.account.status}>
-                {oa.skipped ? "SKIPPED" : oa.account.status}
-              </Badge>
-            </div>
-          ))}
+              ))}
+            </Card>
+          )}
         </div>
-      </Card>
+      </div>
 
-      <Card>
-        <h3 className="mb-3 font-semibold">لاگ زنده</h3>
-        <div className="max-h-80 space-y-2 overflow-y-auto">
-          {o.logs.map((log) => (
-            <div key={log.id} className="rounded-lg bg-[var(--bg)] px-3 py-2 text-xs">
-              <span className="text-[var(--muted)]">
-                {new Date(log.createdAt).toLocaleTimeString("fa-IR")} · {log.level}
-              </span>
-              <div className="mt-0.5">{log.message}</div>
-            </div>
-          ))}
-        </div>
-      </Card>
+      <div>
+        <SectionTitle>اکانت‌ها</SectionTitle>
+        {!order.accounts.length && <Empty title="اکانتی وصل نیست" />}
+        {!!order.accounts.length && (
+          <Card>
+            {order.accounts.map((row, i) => (
+              <div
+                key={row.id}
+                className={`flex items-center justify-between gap-3 px-4 py-3 ${i > 0 ? "border-t border-[var(--line)]" : ""}`}
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-sm">
+                    {row.account.label || row.account.phone || row.account.username || row.account.id}
+                  </div>
+                  <div className="text-[12px] text-[var(--muted)]">
+                    {faNum(row.inviteCount)} دعوت{row.skipped ? ` · ${row.skipReason}` : ""}
+                  </div>
+                </div>
+                <Badge tone={row.skipped ? "DISABLED" : row.account.status}>
+                  {row.skipped ? "SKIPPED" : row.account.status}
+                </Badge>
+              </div>
+            ))}
+          </Card>
+        )}
+      </div>
+
+      <div>
+        <SectionTitle>لاگ</SectionTitle>
+        {!order.logs.length && <Empty title="هنوز لاگی نیست" />}
+        {!!order.logs.length && (
+          <Card className="max-h-80 overflow-y-auto">
+            {order.logs.map((log, i) => (
+              <div key={log.id} className={`px-4 py-2.5 text-[12px] ${i > 0 ? "border-t border-[var(--line)]" : ""}`}>
+                <div className={log.level === "error" ? "text-[var(--danger)]" : log.level === "warn" ? "text-[var(--warn)]" : "text-[var(--muted)]"}>
+                  {new Date(log.createdAt).toLocaleTimeString("fa-IR")}
+                </div>
+                <div className="mt-0.5 leading-5">{log.message}</div>
+              </div>
+            ))}
+          </Card>
+        )}
+      </div>
+
+      <Dialog
+        open={askCancel}
+        title="لغو سفارش؟"
+        text="کارهای باقی‌مانده متوقف می‌شود و این سفارش دیگر ادامه پیدا نمی‌کند."
+        confirmLabel={busy ? "در حال لغو…" : "لغو سفارش"}
+        danger
+        onClose={() => setAskCancel(false)}
+        onConfirm={() => void action("cancel")}
+      />
     </div>
   );
 }

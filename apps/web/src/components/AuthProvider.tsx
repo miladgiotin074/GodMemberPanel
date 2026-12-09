@@ -54,6 +54,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (tg) {
         tg.ready();
         tg.expand();
+        tg.setHeaderColor?.("#0f1214");
+        tg.setBackgroundColor?.("#0f1214");
+        tg.disableVerticalSwipes?.();
       }
 
       const initData = tg?.initData || localStorage.getItem("gmp_init_data") || "";
@@ -121,23 +124,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   if (!ready) {
     return (
-      <div className="grid min-h-screen place-items-center text-[var(--muted)]">
-        در حال ورود…
+      <div className="grid min-h-screen place-items-center bg-[var(--bg)]">
+        <div className="text-center">
+          <div className="mx-auto grid h-16 w-16 place-items-center rounded-3xl bg-[var(--accent)] text-xl font-bold text-[var(--on-accent)]">
+            GM
+          </div>
+          <div className="mt-4 text-sm text-[var(--muted)]">در حال باز شدن…</div>
+          <div className="boot-bar mx-auto mt-4 h-1 w-24 overflow-hidden rounded-full bg-white/10">
+            <span />
+          </div>
+        </div>
       </div>
     );
   }
 
   if (error || !admin) {
     return (
-      <div className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center gap-4 px-4 text-center">
-        <div className="text-sm tracking-[0.2em] text-[var(--accent)] uppercase">God Member</div>
-        <h1 className="text-2xl font-semibold">دسترسی محدود</h1>
-        <p className="text-sm text-[var(--muted)]">
-          {error || "برای استفاده از پنل باید ادمین مجاز باشید و مینی‌اپ را از ربات باز کنید."}
+      <div className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center gap-4 bg-[var(--bg)] px-6 text-center">
+        <div className="grid h-16 w-16 place-items-center rounded-3xl bg-[var(--accent)] text-xl font-bold text-[var(--on-accent)]">
+          GM
+        </div>
+        <h1 className="text-xl font-semibold">دسترسی محدود</h1>
+        <p className="text-sm leading-6 text-[var(--muted)]">
+          {error || "برای استفاده باید ادمین باشید و پنل را از ربات باز کنید."}
         </p>
         <button
           onClick={() => void refresh()}
-          className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[#042f2e]"
+          className="press h-11 rounded-2xl bg-[var(--accent)] px-5 text-sm font-semibold text-[var(--on-accent)]"
         >
           تلاش مجدد
         </button>

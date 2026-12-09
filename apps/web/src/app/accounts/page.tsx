@@ -2,7 +2,35 @@
 
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import { Badge, Button, Card, Input, Label, TextArea } from "@/components/Shell";
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  Empty,
+  faNum,
+  FilterChips,
+  Input,
+  Label,
+  ListSkeleton,
+  Notice,
+  SectionTitle,
+  Sheet,
+  statusLabel,
+  TextArea,
+} from "@/components/Shell";
+
+function avatarLetter(account: { label: string | null; username: string | null; phone: string | null }) {
+  const source = (account.label || account.username || account.phone || "A").replace(/^\+/, "");
+  return source.trim().slice(0, 1) || "A";
+}
+
+function accountMeta(account: { label: string | null; username: string | null; phone: string | null }) {
+  const title = account.label || account.phone || account.username || "";
+  return [account.phone && account.phone !== title ? account.phone : null, account.username && account.username !== title ? `@${account.username}` : null]
+    .filter(Boolean)
+    .join(" ");
+}
 
 type Account = {
   id: string;
@@ -24,19 +52,58 @@ export default function AccountsPage() {
   const [importText, setImportText] = useState("");
   const [phone, setPhone] = useState("");
   const [session, setSession] = useState("");
+  const [query, setQuery] = useState("");
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("all");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  async function load() {
-    const res = await api<{ accounts: Account[]; stats: Record<string, number> }>("/api/accounts");
-    setAccounts(res.accounts);
-    setStats(res.stats);
-  }
+  const [loading, setLoading] = useState(true);
+  const [booted, setBooted] = useState(false);
+  const [tab, setTab] = useState<"list" | "add">("list");
+  const [tick, setTick] = useState(0);
+  const [sheet, setSheet] = useState<Account | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<Account | null>(null);
 
   useEffect(() => {
-    load().catch((e) => setError(e.message));
+    const fromUrl = new URLSearchParams(window.location.search).get("status");
+    if (fromUrl) setStatus(fromUrl);
+    setBooted(true);
   }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(query.trim()), 280);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    if (!booted) return;
+    let cancel = false;
+    const params = new URLSearchParams();
+    if (status !== "all") params.set("status", status);
+    if (search) params.set("search", search);
+    const qs = params.toString();
+    api<{ accounts: Account[]; stats: Record<string, number> }>(`/api/accounts${qs ? `?${qs}` : ""}`)
+      .then((res) => {
+        if (cancel) return;
+        setAccounts(res.accounts);
+        setStats(res.stats);
+        setError(null);
+      })
+      .catch((e) => {
+        if (!cancel) setError(e instanceof Error ? e.message : "error");
+      })
+      .finally(() => {
+        if (!cancel) setLoading(false);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [booted, status, search, tick]);
+
+  function reload() {
+    setTick((n) => n + 1);
+  }
 
   async function addOne() {
     setBusy(true);
@@ -48,8 +115,9 @@ export default function AccountsPage() {
       });
       setPhone("");
       setSession("");
-      setMessage("اکانت اضافه شد و health-check در صف قرار گرفت");
-      await load();
+      setMessage("اکانت اضافه شد و بررسی اتصال شروع شد");
+      setTab("list");
+      reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : "error");
     } finally {
@@ -66,8 +134,9 @@ export default function AccountsPage() {
         body: JSON.stringify({ text: importText }),
       });
       setImportText("");
-      setMessage(`${res.imported} اکانت ایمپورت شد`);
-      await load();
+      setMessage(`${faNum(res.imported)} اکانت ایمپورت شد`);
+      setTab("list");
+      reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : "error");
     } finally {
@@ -75,126 +144,232 @@ export default function AccountsPage() {
     }
   }
 
-  async function health(id: string) {
+  async function health(account: Account) {
+    setBusy(true);
+    setError(null);
     try {
-      await api(`/api/accounts/${id}/health`, { method: "POST" });
-      await load();
+      await api(`/api/accounts/${account.id}/health`, { method: "POST" });
+      setMessage("اتصال این اکانت سالم است");
+      setSheet(null);
+      reload();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "health failed");
+      setError(e instanceof Error ? e.message : "تست اتصال ناموفق بود");
+      setSheet(null);
+      reload();
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function toggleDisable(a: Account) {
-    await api(`/api/accounts/${a.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status: a.status === "DISABLED" ? "ACTIVE" : "DISABLED" }),
-    });
-    await load();
+  async function toggleDisable(account: Account) {
+    setBusy(true);
+    setError(null);
+    try {
+      await api(`/api/accounts/${account.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: account.status === "DISABLED" ? "ACTIVE" : "DISABLED" }),
+      });
+      setMessage(account.status === "DISABLED" ? "اکانت فعال شد" : "اکانت خاموش شد");
+      setSheet(null);
+      reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "error");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function remove(id: string) {
-    if (!confirm("حذف این اکانت؟")) return;
-    await api(`/api/accounts/${id}`, { method: "DELETE" });
-    await load();
+    setBusy(true);
+    try {
+      await api(`/api/accounts/${id}`, { method: "DELETE" });
+      setMessage("اکانت حذف شد");
+      setPendingDelete(null);
+      setSheet(null);
+      reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const chips = [
+    { id: "all", label: "همه" },
+    ...Object.entries(stats).map(([key, count]) => ({
+      id: key,
+      label: `${statusLabel[key] || key} ${faNum(count)}`,
+    })),
+  ];
+  if (status !== "all" && !chips.some((chip) => chip.id === status)) {
+    chips.push({ id: status, label: statusLabel[status] || status });
   }
 
   return (
-    <div className="space-y-4">
-      <Card>
-        <h2 className="mb-3 text-lg font-semibold">افزودن اکانت</h2>
-        <div className="grid gap-3 md:grid-cols-2">
-          <div>
-            <Label>شماره (اختیاری)</Label>
-            <Input value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" />
-          </div>
-          <div>
-            <Label>Session String</Label>
-            <Input value={session} onChange={(e) => setSession(e.target.value)} dir="ltr" />
-          </div>
-        </div>
-        <div className="mt-3">
-          <Button disabled={busy || !session} onClick={() => void addOne()}>
-            افزودن
-          </Button>
-        </div>
-      </Card>
+    <div className="space-y-3 pt-3">
+      <div className="grid grid-cols-2 rounded-full bg-[var(--surface)] p-1">
+        {(["list", "add"] as const).map((key) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setTab(key)}
+            className={`press h-10 rounded-full text-sm font-medium ${
+              tab === key ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--muted)]"
+            }`}
+          >
+            {key === "list" ? "لیست" : "افزودن"}
+          </button>
+        ))}
+      </div>
 
-      <Card>
-        <h2 className="mb-2 text-lg font-semibold">ایمپورت گروهی</h2>
-        <p className="mb-2 text-xs text-[var(--muted)]">
-          هر خط: <code dir="ltr">session</code> یا <code dir="ltr">phone|session</code> یا{" "}
-          <code dir="ltr">label|phone|session</code>
-        </p>
-        <TextArea
-          rows={6}
-          value={importText}
-          onChange={(e) => setImportText(e.target.value)}
-          dir="ltr"
-          placeholder="+98912...|1BVtsO..."
-        />
-        <div className="mt-3">
-          <Button disabled={busy || !importText.trim()} onClick={() => void bulkImport()}>
-            ایمپورت
-          </Button>
-        </div>
-      </Card>
+      {(message || error) && <Notice tone={error ? "danger" : "ok"}>{error || message}</Notice>}
 
-      {(message || error) && (
-        <Card className={error ? "text-[var(--danger)]" : "text-[var(--ok)]"}>
-          {error || message}
-        </Card>
+      {tab === "add" && (
+        <>
+          <Card className="space-y-3 p-4">
+            <div>
+              <Label>شماره</Label>
+              <Input value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" placeholder="+98912..." inputMode="tel" />
+            </div>
+            <div>
+              <Label>Session string</Label>
+              <Input
+                value={session}
+                onChange={(e) => setSession(e.target.value)}
+                dir="ltr"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+            </div>
+            <Button disabled={busy || session.trim().length < 10} className="w-full" onClick={() => void addOne()}>
+              افزودن اکانت
+            </Button>
+          </Card>
+          <Card className="space-y-3 p-4">
+            <Label>ایمپورت چندخطی</Label>
+            <p className="text-[12px] leading-5 text-[var(--muted)]">
+              هر خط یکی از این شکل‌ها: سشن، یا شماره|سشن، یا نام|شماره|سشن
+            </p>
+            <TextArea
+              rows={6}
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              dir="ltr"
+              placeholder="+98912...|1BVtsO..."
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+            />
+            <Button disabled={busy || !importText.trim()} className="w-full" onClick={() => void bulkImport()}>
+              ایمپورت
+            </Button>
+          </Card>
+        </>
       )}
 
-      <Card>
-        <div className="mb-3 flex flex-wrap gap-2 text-xs text-[var(--muted)]">
-          {Object.entries(stats).map(([k, v]) => (
-            <span key={k} className="rounded-lg border border-[var(--line)] px-2 py-1">
-              {k}: {v}
-            </span>
-          ))}
-        </div>
-        <div className="space-y-2">
-          {accounts.map((a) => (
-            <div
-              key={a.id}
-              className="rounded-xl border border-[var(--line)] bg-[var(--bg-soft)] p-3"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div>
-                  <div className="font-medium">
-                    {a.label || a.phone || a.username || a.id.slice(0, 8)}
-                  </div>
-                  <div className="text-xs text-[var(--muted)]" dir="ltr">
-                    {a.phone} {a.username ? `@${a.username}` : ""}
-                  </div>
-                  <div className="mt-1 text-xs text-[var(--muted)]">
-                    امروز {a.invitesToday} · ساعت {a.invitesHour} · موفق {a.successCount} · خطا{" "}
-                    {a.failCount}
-                  </div>
-                  {a.statusReason && (
-                    <div className="mt-1 text-xs text-[var(--warn)]">{a.statusReason}</div>
-                  )}
-                </div>
-                <Badge tone={a.status}>{a.status}</Badge>
-              </div>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <Button variant="ghost" onClick={() => void health(a.id)}>
-                  Health
-                </Button>
-                <Button variant="ghost" onClick={() => void toggleDisable(a)}>
-                  {a.status === "DISABLED" ? "فعال‌سازی" : "غیرفعال"}
-                </Button>
-                <Button variant="danger" onClick={() => void remove(a.id)}>
-                  حذف
-                </Button>
-              </div>
-            </div>
-          ))}
-          {!accounts.length && (
-            <div className="text-sm text-[var(--muted)]">هنوز اکانتی اضافه نشده.</div>
+      {tab === "list" && (
+        <>
+          <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="جستجو نام، شماره یا یوزرنیم" />
+          <FilterChips value={status} onChange={setStatus} options={chips} />
+          {loading && <ListSkeleton rows={5} />}
+          {!loading && !accounts.length && (
+            <Empty
+              title={search || status !== "all" ? "نتیجه‌ای نیست" : "اکانتی نیست"}
+              hint={search || status !== "all" ? "عبارت یا فیلتر را عوض کنید" : "از تب افزودن سشن را وارد کنید"}
+            />
           )}
-        </div>
-      </Card>
+          {!loading && !!accounts.length && (
+            <div>
+              <SectionTitle>{faNum(accounts.length)} اکانت</SectionTitle>
+              <Card>
+                {accounts.map((account, i) => (
+                  <button
+                    key={account.id}
+                    type="button"
+                    onClick={() => setSheet(account)}
+                    className={`press flex w-full items-start justify-between gap-3 px-4 py-3 text-right ${
+                      i > 0 ? "border-t border-[var(--line)]" : ""
+                    }`}
+                  >
+                    <div className="flex min-w-0 gap-3">
+                        <div className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-[var(--accent-dim)] text-sm font-semibold text-[var(--accent)]">
+                          {avatarLetter(account)}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="truncate font-medium">
+                            {account.label || account.phone || (account.username ? `@${account.username}` : account.id.slice(0, 8))}
+                          </div>
+                          {!!accountMeta(account) && (
+                            <div className="truncate text-[12px] text-[var(--muted)]" dir="ltr">
+                              {accountMeta(account)}
+                            </div>
+                          )}
+                        <div className="mt-1 text-[11px] text-[var(--muted)]">
+                          امروز {faNum(account.invitesToday)} · ساعت {faNum(account.invitesHour)} · موفق{" "}
+                          {faNum(account.successCount)}
+                        </div>
+                        {account.statusReason && (
+                          <div className="mt-1 line-clamp-2 text-[11px] text-[var(--warn)]">{account.statusReason}</div>
+                        )}
+                      </div>
+                    </div>
+                    <Badge tone={account.status}>{account.status}</Badge>
+                  </button>
+                ))}
+              </Card>
+            </div>
+          )}
+        </>
+      )}
+
+      <Sheet
+        open={!!sheet}
+        title={sheet?.label || sheet?.phone || sheet?.username || "اکانت"}
+        onClose={() => setSheet(null)}
+      >
+        {sheet && (
+          <div className="overflow-hidden rounded-2xl bg-[var(--surface)]">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void health(sheet)}
+              className="press h-12 w-full px-4 text-right text-sm disabled:opacity-50"
+            >
+              تست اتصال
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void toggleDisable(sheet)}
+              className="press h-12 w-full border-t border-[var(--line)] px-4 text-right text-sm disabled:opacity-50"
+            >
+              {sheet.status === "DISABLED" ? "فعال کردن" : "خاموش کردن"}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setPendingDelete(sheet);
+                setSheet(null);
+              }}
+              className="press h-12 w-full border-t border-[var(--line)] px-4 text-right text-sm text-[var(--danger)] disabled:opacity-50"
+            >
+              حذف اکانت
+            </button>
+          </div>
+        )}
+      </Sheet>
+
+      <Dialog
+        open={!!pendingDelete}
+        title="حذف اکانت؟"
+        text="سشن از استخر پاک می‌شود. سفارش‌های قبلی این اکانت دست‌نخورده می‌مانند."
+        confirmLabel={busy ? "در حال حذف…" : "حذف"}
+        danger
+        onClose={() => setPendingDelete(null)}
+        onConfirm={() => pendingDelete && void remove(pendingDelete.id)}
+      />
     </div>
   );
 }

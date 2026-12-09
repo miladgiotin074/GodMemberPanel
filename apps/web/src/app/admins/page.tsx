@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Button, Card, Input, Label } from "@/components/Shell";
+import { Badge, Button, Card, Empty, Input, Label, ListSkeleton, Notice } from "@/components/Shell";
 
 type Admin = {
   id: string;
@@ -20,6 +20,7 @@ export default function AdminsPage() {
   const [telegramId, setTelegramId] = useState("");
   const [username, setUsername] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
 
   async function load() {
     const res = await api<{ admins: Admin[] }>("/api/admins");
@@ -27,12 +28,21 @@ export default function AdminsPage() {
   }
 
   useEffect(() => {
-    if (me?.role !== "SUPER_ADMIN") return;
-    load().catch((e) => setError(e.message));
+    if (me?.role !== "SUPER_ADMIN") {
+      setLoading(false);
+      return;
+    }
+    load()
+      .catch((e) => setError(e.message))
+      .finally(() => setLoading(false));
   }, [me]);
 
   if (me?.role !== "SUPER_ADMIN") {
-    return <Card className="text-[var(--muted)]">فقط سوپرادمین به این بخش دسترسی دارد.</Card>;
+    return (
+      <div className="pt-3">
+        <Empty title="دسترسی ندارید" hint="فقط سوپرادمین می‌تواند ادمین اضافه کند." />
+      </div>
+    );
   }
 
   async function add() {
@@ -50,61 +60,68 @@ export default function AdminsPage() {
     }
   }
 
-  async function toggle(a: Admin) {
-    await api(`/api/admins/${a.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ isActive: !a.isActive }),
-    });
-    await load();
+  async function toggle(admin: Admin) {
+    try {
+      await api(`/api/admins/${admin.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ isActive: !admin.isActive }),
+      });
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "error");
+    }
   }
 
   return (
-    <div className="space-y-4">
-      <Card>
-        <h2 className="mb-3 text-lg font-semibold">افزودن ادمین</h2>
-        <div className="grid gap-3 md:grid-cols-2">
-          <div>
-            <Label>Telegram User ID</Label>
-            <Input value={telegramId} onChange={(e) => setTelegramId(e.target.value)} dir="ltr" />
-          </div>
-          <div>
-            <Label>Username (اختیاری)</Label>
-            <Input value={username} onChange={(e) => setUsername(e.target.value)} dir="ltr" />
-          </div>
+    <div className="space-y-3 pt-3">
+      <Card className="space-y-3 p-4">
+        <div>
+          <Label>آیدی عددی تلگرام</Label>
+          <Input value={telegramId} onChange={(e) => setTelegramId(e.target.value)} dir="ltr" inputMode="numeric" />
         </div>
-        <div className="mt-3">
-          <Button disabled={!telegramId} onClick={() => void add()}>
-            افزودن
-          </Button>
+        <div>
+          <Label>یوزرنیم</Label>
+          <Input value={username} onChange={(e) => setUsername(e.target.value)} dir="ltr" autoCapitalize="none" />
         </div>
-        {error && <div className="mt-2 text-sm text-[var(--danger)]">{error}</div>}
+        <Button disabled={!telegramId.trim()} className="w-full" onClick={() => void add()}>
+          افزودن ادمین
+        </Button>
+        {error && <Notice tone="danger">{error}</Notice>}
       </Card>
 
-      <Card>
-        <div className="space-y-2">
-          {admins.map((a) => (
+      {loading && <ListSkeleton rows={3} />}
+      {!loading && !admins.length && <Empty title="ادمینی نیست" />}
+      {!loading && !!admins.length && (
+        <Card>
+          {admins.map((admin, i) => (
             <div
-              key={a.id}
-              className="flex items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--bg-soft)] px-3 py-3"
+              key={admin.id}
+              className={`flex items-center justify-between gap-3 px-4 py-3 ${i > 0 ? "border-t border-[var(--line)]" : ""}`}
             >
-              <div>
-                <div className="font-medium">{a.displayName || a.username || a.telegramId}</div>
-                <div className="text-xs text-[var(--muted)]" dir="ltr">
-                  {a.telegramId} {a.username ? `@${a.username}` : ""}
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-[var(--accent-dim)] text-sm font-semibold text-[var(--accent)]">
+                  {(admin.displayName || admin.username || admin.telegramId).slice(0, 1)}
+                </div>
+                <div className="min-w-0">
+                  <div className="truncate font-medium">{admin.displayName || admin.username || admin.telegramId}</div>
+                  <div className="truncate text-[12px] text-[var(--muted)]" dir="ltr">
+                    {admin.telegramId}
+                    {admin.username ? ` @${admin.username}` : ""}
+                  </div>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
-                <Badge tone={a.isActive ? "ACTIVE" : "DISABLED"}>{a.role}</Badge>
-                {a.id !== me?.id && (
-                  <Button variant="ghost" onClick={() => void toggle(a)}>
-                    {a.isActive ? "غیرفعال" : "فعال"}
+              <div className="flex shrink-0 flex-col items-end gap-2">
+                <Badge tone={admin.isActive ? "ACTIVE" : "DISABLED"}>{admin.role}</Badge>
+                {admin.id !== me?.id && (
+                  <Button variant="ghost" className="px-3" onClick={() => void toggle(admin)}>
+                    {admin.isActive ? "خاموش" : "روشن"}
                   </Button>
                 )}
               </div>
             </div>
           ))}
-        </div>
-      </Card>
+        </Card>
+      )}
     </div>
   );
 }

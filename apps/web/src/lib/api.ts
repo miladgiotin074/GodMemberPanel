@@ -64,9 +64,53 @@ export async function api<T = unknown>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || res.statusText || "Request failed");
+    throw new Error(readableError(data, res.statusText));
   }
   return data as T;
+}
+
+const knownErrors: Record<string, string> = {
+  "No valid usernames or phone numbers found": "یوزرنیم یا شماره معتبری پیدا نشد",
+  "No available accounts in pool": "اکانت آماده‌ای در استخر نیست",
+  "Not found": "پیدا نشد",
+  Unauthorized: "دسترسی ندارید",
+  "text required": "متن خالی است",
+  "No valid rows": "ردیف معتبری پیدا نشد",
+  "Only SUPER_ADMIN can update settings": "فقط سوپرادمین می‌تواند تنظیمات را ذخیره کند",
+  "Request failed": "خطا در ارتباط با سرور",
+  "Dev login failed": "ورود آزمایشی ناموفق بود",
+};
+
+const fieldNames: Record<string, string> = {
+  groupLink: "لینک گروه",
+  targetsText: "لیست هدف",
+  maxAccounts: "تعداد اکانت",
+  sessionString: "سشن",
+  phone: "شماره",
+  host: "آدرس پروکسی",
+  port: "پورت",
+  apiId: "api_id",
+  apiHash: "api_hash",
+  telegramId: "آیدی تلگرام",
+};
+
+function translate(message: string) {
+  return knownErrors[message] || message || "خطا در ارتباط با سرور";
+}
+
+function readableError(data: unknown, statusText: string) {
+  if (!data || typeof data !== "object") return translate(statusText || "Request failed");
+  const err = (data as { error?: unknown }).error;
+  if (typeof err === "string") return translate(err);
+  if (err && typeof err === "object") {
+    const flat = err as { formErrors?: string[]; fieldErrors?: Record<string, string[]> };
+    const fields = Object.entries(flat.fieldErrors || {}).flatMap(([key, msgs]) =>
+      (msgs || []).map((m) => `${fieldNames[key] || key}: ${m}`),
+    );
+    const parts = [...(flat.formErrors || []), ...fields];
+    if (parts.length) return parts.join(" · ");
+  }
+  return translate(statusText || "Request failed");
 }
 
 export async function loginWithTelegram(initData: string) {
@@ -89,6 +133,9 @@ declare global {
         ready: () => void;
         expand: () => void;
         close: () => void;
+        setHeaderColor?: (color: string) => void;
+        setBackgroundColor?: (color: string) => void;
+        disableVerticalSwipes?: () => void;
         themeParams: Record<string, string>;
         colorScheme: "light" | "dark";
         MainButton: {
@@ -98,7 +145,11 @@ declare global {
           onClick: (cb: () => void) => void;
           offClick: (cb: () => void) => void;
         };
-        HapticFeedback?: { impactOccurred: (style: string) => void };
+        HapticFeedback?: {
+          impactOccurred: (style: "light" | "medium" | "heavy" | "rigid" | "soft") => void;
+          notificationOccurred: (type: "error" | "success" | "warning") => void;
+          selectionChanged: () => void;
+        };
       };
     };
   }

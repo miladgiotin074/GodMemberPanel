@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import { parseTargets } from "@gmp/shared";
 import { api } from "@/lib/api";
-import { Button, Card, Input, Label, TextArea } from "@/components/Shell";
+import { Button, Card, faNum, Input, Label, Notice, StickyBar, TextArea } from "@/components/Shell";
 
 export default function NewOrderPage() {
   const router = useRouter();
@@ -14,8 +15,15 @@ export default function NewOrderPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const parsed = useMemo(() => parseTargets(targetsText), [targetsText]);
+  const phones = parsed.filter((item) => item.kind === "PHONE").length;
+  const users = parsed.filter((item) => item.kind === "USERNAME").length;
+  const hasText = targetsText.trim().length > 0;
+  const canSubmit = groupLink.trim().length >= 3 && parsed.length > 0 && !loading;
+
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (!canSubmit) return;
     setLoading(true);
     setError(null);
     try {
@@ -37,53 +45,72 @@ export default function NewOrderPage() {
   }
 
   return (
-    <Card>
-      <h2 className="mb-4 text-lg font-semibold">سفارش جدید — دعوت به گروه</h2>
-      <form onSubmit={onSubmit} className="space-y-4">
+    <form onSubmit={onSubmit} className="space-y-3 pt-3">
+      <Card className="space-y-3 p-4">
         <div>
-          <Label>عنوان (اختیاری)</Label>
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="کمپین فروردین" />
+          <Label>عنوان</Label>
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="مثلاً کمپین امروز" />
         </div>
         <div>
-          <Label>لینک گروه (عمومی یا خصوصی)</Label>
+          <Label>لینک گروه</Label>
           <Input
             required
             value={groupLink}
             onChange={(e) => setGroupLink(e.target.value)}
-            placeholder="https://t.me/+xxxx یا https://t.me/groupname"
+            placeholder="t.me/+invite یا t.me/group"
             dir="ltr"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
           />
         </div>
-        <div>
-          <Label>لیست کاربران (یوزرنیم یا شماره — هر خط / جدا با فاصله یا کاما)</Label>
-          <TextArea
-            required
-            rows={10}
-            value={targetsText}
-            onChange={(e) => setTargetsText(e.target.value)}
-            placeholder={"@user1\n+98912...\nuser2"}
-            dir="ltr"
-          />
-          <p className="mt-1 text-xs text-[var(--muted)]">
-            می‌توانید متن را پیست کنید یا از فایل کپی کنید. فرمت: username و phone
-          </p>
+      </Card>
+
+      <Card className="space-y-3 p-4">
+        <div className="flex items-center justify-between gap-3">
+          <Label>لیست هدف</Label>
+          <span className="rounded-full bg-[var(--accent-dim)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent)]">
+            {faNum(parsed.length)} مورد
+          </span>
         </div>
+        <p className="text-[12px] leading-5 text-[var(--muted)]">
+          هر خط یک یوزرنیم یا شماره. ویرگول و فاصله هم جداکننده است.
+          {parsed.length > 0 && ` ${faNum(users)} یوزرنیم و ${faNum(phones)} شماره شناسایی شد.`}
+        </p>
+        <TextArea
+          required
+          rows={8}
+          value={targetsText}
+          onChange={(e) => setTargetsText(e.target.value)}
+          placeholder={"@user1\n+98912...\nuser2"}
+          dir="ltr"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+        />
         <div>
-          <Label>حداکثر اکانت از استخر (اختیاری)</Label>
+          <Label>حداکثر اکانت از استخر</Label>
           <Input
             type="number"
             min={1}
+            inputMode="numeric"
             value={maxAccounts}
             onChange={(e) => setMaxAccounts(e.target.value)}
-            placeholder="مثلاً 20"
+            placeholder="خالی = پیش‌فرض تنظیمات"
             dir="ltr"
           />
         </div>
-        {error && <div className="text-sm text-[var(--danger)]">{error}</div>}
-        <Button type="submit" disabled={loading} className="w-full">
-          {loading ? "در حال ایجاد…" : "ایجاد و اجرای سفارش"}
+      </Card>
+
+      {hasText && parsed.length === 0 && (
+        <Notice tone="warn">یوزرنیم یا شماره معتبری در متن پیدا نشد.</Notice>
+      )}
+      {error && <Notice tone="danger">{error}</Notice>}
+      <StickyBar>
+        <Button type="submit" disabled={!canSubmit} className="w-full shadow-[0_8px_24px_rgba(0,0,0,0.25)]">
+          {loading ? "در حال ساخت…" : "شروع سفارش"}
         </Button>
-      </form>
-    </Card>
+      </StickyBar>
+    </form>
   );
 }

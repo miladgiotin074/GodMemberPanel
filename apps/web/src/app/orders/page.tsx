@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { api } from "@/lib/api";
-import { Badge, Button, Card } from "@/components/Shell";
+import { Badge, Card, Empty, faNum, FilterChips, ListSkeleton, Notice, Progress } from "@/components/Shell";
 
 type Order = {
   id: string;
@@ -17,49 +17,79 @@ type Order = {
   groupLink: string;
 };
 
+const filters = [
+  { id: "all", label: "همه" },
+  { id: "live", label: "جاری" },
+  { id: "done", label: "تمام" },
+  { id: "bad", label: "مشکل‌دار" },
+];
+
+function matchFilter(status: string, filter: string) {
+  if (filter === "live") return ["RUNNING", "QUEUED", "PAUSED", "PENDING"].includes(status);
+  if (filter === "done") return status === "COMPLETED";
+  if (filter === "bad") return status === "FAILED" || status === "CANCELLED";
+  return true;
+}
+
 export default function OrdersPage() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState("all");
 
   useEffect(() => {
     api<{ orders: Order[] }>("/api/orders")
       .then((d) => setOrders(d.orders))
-      .catch((e) => setError(e.message));
+      .catch((e) => setError(e.message))
+      .finally(() => setLoading(false));
   }, []);
 
+  const visible = useMemo(() => orders.filter((order) => matchFilter(order.status, filter)), [orders, filter]);
+
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold">سفارش‌ها</h2>
-        <Link href="/orders/new">
-          <Button>افزودن سفارش</Button>
-        </Link>
-      </div>
-
-      {error && <Card className="text-[var(--danger)]">{error}</Card>}
-
-      <div className="space-y-2">
-        {orders.map((o) => (
-          <Link key={o.id} href={`/orders/${o.id}`}>
-            <Card className="mb-2 transition hover:border-[var(--accent)]/40">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="font-medium">{o.title || "بدون عنوان"}</div>
-                  <div className="mt-1 text-xs text-[var(--muted)] break-all">{o.groupLink}</div>
-                  <div className="mt-2 text-xs text-[var(--muted)]">
-                    موفق {o.successCount} · ناموفق {o.failedCount} · اسکیپ {o.skippedCount} از{" "}
-                    {o.totalTargets}
+    <div className="space-y-3 pt-3">
+      <FilterChips value={filter} onChange={setFilter} options={filters} />
+      {error && <Notice tone="danger">{error}</Notice>}
+      {loading && <ListSkeleton rows={5} />}
+      {!loading && !error && !orders.length && <Empty title="سفارشی ثبت نشده" hint="با دکمه + یک سفارش بسازید" />}
+      {!loading && !error && !!orders.length && !visible.length && (
+        <Empty title="در این وضعیت سفارشی نیست" hint="فیلتر دیگری را انتخاب کنید" />
+      )}
+      {!!visible.length && (
+        <Card>
+          {visible.map((order, i) => {
+            const done = order.successCount + order.failedCount + order.skippedCount;
+            const pct = order.totalTargets ? Math.round((done / order.totalTargets) * 100) : 0;
+            return (
+              <Link
+                key={order.id}
+                href={`/orders/${order.id}`}
+                className={`press block px-4 py-3 ${i > 0 ? "border-t border-[var(--line)]" : ""}`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="truncate font-medium">{order.title || "بدون عنوان"}</div>
+                    <div className="mt-0.5 truncate text-[12px] text-[var(--muted)]" dir="ltr">
+                      {order.groupLink}
+                    </div>
                   </div>
+                  <Badge tone={order.status}>{order.status}</Badge>
                 </div>
-                <Badge tone={o.status}>{o.status}</Badge>
-              </div>
-            </Card>
-          </Link>
-        ))}
-        {!orders.length && !error && (
-          <Card className="text-sm text-[var(--muted)]">سفارشی نیست.</Card>
-        )}
-      </div>
+                <div className="mt-3">
+                  <Progress value={pct} />
+                </div>
+                <div className="mt-2 flex justify-between text-[11px] text-[var(--muted)]">
+                  <span>موفق {faNum(order.successCount)}</span>
+                  <span>خطا {faNum(order.failedCount)}</span>
+                  <span>
+                    {faNum(done)}/{faNum(order.totalTargets)}
+                  </span>
+                </div>
+              </Link>
+            );
+          })}
+        </Card>
+      )}
     </div>
   );
 }

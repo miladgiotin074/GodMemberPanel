@@ -1,33 +1,50 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { api } from "@/lib/api";
 import { useAuth } from "@/components/AuthProvider";
-import { Button, Card, Input, Label } from "@/components/Shell";
+import { Button, Card, Input, Label, ListSkeleton, Notice, SectionTitle, Skeleton, statusLabel, StickyBar } from "@/components/Shell";
 
 type Settings = Record<string, string | number | boolean | null>;
 
-const fields: Array<{ key: string; label: string; type?: string }> = [
-  { key: "proxyHost", label: "آدرس پروکسی SOCKS5" },
-  { key: "proxyPort", label: "پورت پروکسی", type: "number" },
-  { key: "proxyUsername", label: "یوزرنیم پروکسی (اختیاری)" },
-  { key: "proxyPassword", label: "پسورد پروکسی (اختیاری)" },
-  { key: "apiId", label: "Telegram api_id", type: "number" },
-  { key: "apiHash", label: "Telegram api_hash" },
-  { key: "inviteDelayMinMs", label: "حداقل تأخیر دعوت (ms)", type: "number" },
-  { key: "inviteDelayMaxMs", label: "حداکثر تأخیر دعوت (ms)", type: "number" },
-  { key: "joinDelayMs", label: "تأخیر بعد از Join (ms)", type: "number" },
-  { key: "leaveDelayMs", label: "تأخیر قبل از Leave (ms)", type: "number" },
-  { key: "accountSwitchDelayMs", label: "تأخیر تعویض اکانت (ms)", type: "number" },
-  { key: "maxInvitesPerAccountPerHour", label: "حداکثر دعوت/ساعت هر اکانت", type: "number" },
-  { key: "maxInvitesPerAccountPerDay", label: "حداکثر دعوت/روز هر اکانت", type: "number" },
-  { key: "maxConcurrentAccountsGlobal", label: "حداکثر اتصال همزمان", type: "number" },
-  { key: "maxAccountsPerOrder", label: "حداکثر اکانت در هر سفارش", type: "number" },
-  { key: "floodSleepThresholdSec", label: "آستانه auto-sleep برای FloodWait (ثانیه)", type: "number" },
-  { key: "floodCooldownMultiplier", label: "ضریب کول‌داون Flood", type: "number" },
-  { key: "peerFloodDisableHours", label: "ساعات غیرفعال بعد از PEER_FLOOD", type: "number" },
-  { key: "maxJoinRetries", label: "حداکثر تلاش Join", type: "number" },
+const groups: Array<{ title: string; fields: Array<{ key: string; label: string; type?: string }> }> = [
+  {
+    title: "پروکسی MTProto",
+    fields: [
+      { key: "proxyHost", label: "آدرس SOCKS5" },
+      { key: "proxyPort", label: "پورت", type: "number" },
+      { key: "proxyUsername", label: "یوزرنیم" },
+      { key: "proxyPassword", label: "رمز" },
+    ],
+  },
+  {
+    title: "Telegram API",
+    fields: [
+      { key: "apiId", label: "api_id", type: "number" },
+      { key: "apiHash", label: "api_hash" },
+    ],
+  },
+  {
+    title: "سرعت و محدودیت",
+    fields: [
+      { key: "inviteDelayMinMs", label: "حداقل تأخیر دعوت (ms)", type: "number" },
+      { key: "inviteDelayMaxMs", label: "حداکثر تأخیر دعوت (ms)", type: "number" },
+      { key: "joinDelayMs", label: "تأخیر Join", type: "number" },
+      { key: "leaveDelayMs", label: "تأخیر Leave", type: "number" },
+      { key: "accountSwitchDelayMs", label: "تأخیر تعویض اکانت", type: "number" },
+      { key: "maxInvitesPerAccountPerHour", label: "سقف ساعتی هر اکانت", type: "number" },
+      { key: "maxInvitesPerAccountPerDay", label: "سقف روزانه هر اکانت", type: "number" },
+      { key: "maxConcurrentAccountsGlobal", label: "اتصال همزمان", type: "number" },
+      { key: "maxAccountsPerOrder", label: "اکانت در هر سفارش", type: "number" },
+      { key: "floodSleepThresholdSec", label: "آستانه FloodWait (ثانیه)", type: "number" },
+      { key: "floodCooldownMultiplier", label: "ضریب کول‌داون", type: "number" },
+      { key: "peerFloodDisableHours", label: "ساعت استراحت PEER_FLOOD", type: "number" },
+      { key: "maxJoinRetries", label: "تلاش Join", type: "number" },
+    ],
+  },
 ];
+const fields = groups.flatMap((group) => group.fields);
 
 export default function SettingsPage() {
   const { admin } = useAuth();
@@ -35,11 +52,13 @@ export default function SettingsPage() {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     api<{ settings: Settings }>("/api/settings")
       .then((d) => setSettings(d.settings))
-      .catch((e) => setError(e.message));
+      .catch((e) => setError(e.message))
+      .finally(() => setLoading(false));
   }, []);
 
   async function save() {
@@ -58,19 +77,13 @@ export default function SettingsPage() {
             ? undefined
             : settings.apiHash,
       };
-      for (const f of fields) {
-        if (
-          [
-            "proxyHost",
-            "proxyPort",
-            "proxyUsername",
-            "proxyPassword",
-            "apiId",
-            "apiHash",
-          ].includes(f.key)
-        )
+      for (const field of fields) {
+        if (["proxyHost", "proxyPort", "proxyUsername", "proxyPassword", "apiId", "apiHash"].includes(field.key)) {
           continue;
-        body[f.key] = settings[f.key];
+        }
+        const value = settings[field.key];
+        if (value === "" || value === null || Number.isNaN(value)) continue;
+        body[field.key] = value;
       }
       const res = await api<{ settings: Settings }>("/api/settings", {
         method: "PATCH",
@@ -88,46 +101,83 @@ export default function SettingsPage() {
   const readonly = admin?.role !== "SUPER_ADMIN";
 
   return (
-    <Card>
-      <h2 className="mb-1 text-lg font-semibold">تنظیمات</h2>
-      <p className="mb-4 text-xs text-[var(--muted)]">
-        تمام ترافیک MTProto از طریق پروکسی SOCKS5 ارسال می‌شود. پارامترهای ضد محدودیت برای مصرف تجاری
-        قابل تنظیم‌اند.
-      </p>
+    <div className="space-y-4 pt-3">
+      <Card className="flex items-center gap-3 px-4 py-4">
+        <div className="grid h-12 w-12 place-items-center rounded-2xl bg-[var(--accent)] text-base font-bold text-[var(--on-accent)]">
+          {(admin?.displayName || admin?.username || "A").slice(0, 1)}
+        </div>
+        <div className="min-w-0">
+          <div className="truncate font-semibold">{admin?.displayName || admin?.username || admin?.telegramId}</div>
+          <div className="text-[12px] text-[var(--muted)]">{statusLabel[admin?.role || ""] || admin?.role}</div>
+        </div>
+      </Card>
 
-      <div className="grid gap-3 md:grid-cols-2">
-        {fields.map((f) => (
-          <div key={f.key}>
-            <Label>{f.label}</Label>
-            <Input
-              type={f.type || "text"}
-              dir="ltr"
-              disabled={readonly}
-              value={String(settings[f.key] ?? "")}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  [f.key]: f.type === "number" ? Number(e.target.value) : e.target.value,
-                }))
-              }
-            />
-          </div>
-        ))}
-      </div>
+      <Link href="/admins" className="press flex items-center justify-between rounded-3xl bg-[var(--surface)] px-4 py-4">
+        <div>
+          <div className="font-medium">ادمین‌ها</div>
+          <div className="text-[12px] text-[var(--muted)]">چه کسانی به پنل دسترسی دارند</div>
+        </div>
+        <ChevronIcon />
+      </Link>
 
-      {readonly && (
-        <div className="mt-3 text-sm text-[var(--warn)]">فقط SUPER_ADMIN می‌تواند تنظیمات را تغییر دهد.</div>
-      )}
-      {message && <div className="mt-3 text-sm text-[var(--ok)]">{message}</div>}
-      {error && <div className="mt-3 text-sm text-[var(--danger)]">{error}</div>}
-
-      {!readonly && (
-        <div className="mt-4">
-          <Button disabled={busy} onClick={() => void save()}>
-            ذخیره تنظیمات
-          </Button>
+      {loading && (
+        <div className="space-y-3">
+          <Skeleton className="h-6 w-28 rounded-lg" />
+          <ListSkeleton rows={4} />
         </div>
       )}
-    </Card>
+
+      {!loading &&
+        groups.map((group) => (
+          <div key={group.title}>
+            <SectionTitle>{group.title}</SectionTitle>
+            <Card className="space-y-3 p-4">
+              {group.fields.map((field) => (
+                <div key={field.key}>
+                  <Label>{field.label}</Label>
+                  <Input
+                    type={field.key === "proxyPassword" ? "password" : field.type || "text"}
+                    inputMode={field.type === "number" ? "decimal" : undefined}
+                    dir="ltr"
+                    disabled={readonly}
+                    autoComplete="off"
+                    value={String(settings[field.key] ?? "")}
+                    onChange={(e) =>
+                      setSettings((current) => ({
+                        ...current,
+                        [field.key]:
+                          field.type === "number"
+                            ? e.target.value === ""
+                              ? ""
+                              : Number(e.target.value)
+                            : e.target.value,
+                      }))
+                    }
+                  />
+                </div>
+              ))}
+            </Card>
+          </div>
+        ))}
+
+      {readonly && <Notice tone="warn">فقط سوپرادمین می‌تواند ذخیره کند.</Notice>}
+      {message && <Notice>{message}</Notice>}
+      {error && <Notice tone="danger">{error}</Notice>}
+      {!readonly && !loading && (
+        <StickyBar>
+          <Button disabled={busy} className="w-full" onClick={() => void save()}>
+            {busy ? "در حال ذخیره…" : "ذخیره تنظیمات"}
+          </Button>
+        </StickyBar>
+      )}
+    </div>
+  );
+}
+
+function ChevronIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="text-[var(--muted)]">
+      <path d="M15 5l-7 7 7 7" />
+    </svg>
   );
 }
