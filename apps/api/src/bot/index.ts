@@ -4,7 +4,7 @@ import { config } from "../config";
 import { findActiveAdmin } from "../lib/auth";
 
 let bot: Bot | null = null;
-let botState: "disabled" | "down" | "starting" | "polling" = "down";
+let botState: "disabled" | "invalid-token" | "down" | "starting" | "polling" = "down";
 
 export function getBot() {
   return bot;
@@ -23,6 +23,15 @@ export async function startBot() {
   if (!token) {
     botState = "disabled";
     console.warn("[bot] BOT_TOKEN missing — bot disabled");
+    return null;
+  }
+
+  if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(token)) {
+    botState = "invalid-token";
+    console.error(
+      `[bot] BOT_TOKEN format is invalid (length=${token.length}). ` +
+        "Set the token from @BotFather in /opt/god-member-panel/.env then restart gmp-api.",
+    );
     return null;
   }
 
@@ -138,7 +147,15 @@ async function poll(token: string) {
       console.warn("[bot] polling stopped");
     } catch (err) {
       botState = "down";
+      const message = err instanceof Error ? err.message : String(err);
       console.error("[bot] polling failed", err);
+      if (message.includes("401") || message.toLowerCase().includes("unauthorized")) {
+        botState = "invalid-token";
+        console.error(
+          "[bot] Telegram rejected BOT_TOKEN. Replace BOT_TOKEN in /opt/god-member-panel/.env with the token from @BotFather, then: pm2 restart gmp-api --update-env",
+        );
+        return;
+      }
     }
     try {
       await instance.stop();

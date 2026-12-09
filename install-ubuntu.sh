@@ -113,30 +113,39 @@ clone_or_update() {
   fi
 }
 
+dotenv_quote() {
+  local v="$1"
+  v=${v//\\/\\\\}
+  v=${v//\"/\\\"}
+  v=${v//$'\r'/}
+  v=${v//$'\n'/}
+  printf '"%s"' "$v"
+}
+
 write_env() {
   local env_file="$APP_DIR/.env"
   cat > "$env_file" <<EOF
-DATABASE_URL=${DATABASE_URL}
+DATABASE_URL=$(dotenv_quote "$DATABASE_URL")
 REDIS_URL=redis://127.0.0.1:6379
 
 API_PORT=4000
 API_HOST=0.0.0.0
-JWT_SECRET=${JWT_SECRET}
-CORS_ORIGIN=${PUBLIC_WEB_URL}
-PUBLIC_API_URL=${PUBLIC_API_URL}
-PUBLIC_WEB_URL=${PUBLIC_WEB_URL}
+JWT_SECRET=$(dotenv_quote "$JWT_SECRET")
+CORS_ORIGIN=$(dotenv_quote "$PUBLIC_WEB_URL")
+PUBLIC_API_URL=$(dotenv_quote "$PUBLIC_API_URL")
+PUBLIC_WEB_URL=$(dotenv_quote "$PUBLIC_WEB_URL")
 
-BOT_TOKEN=${BOT_TOKEN}
-BOT_USERNAME=${BOT_USERNAME}
-ADMIN_TELEGRAM_IDS=${ADMIN_TELEGRAM_IDS}
+BOT_TOKEN=$(dotenv_quote "$BOT_TOKEN")
+BOT_USERNAME=$(dotenv_quote "$BOT_USERNAME")
+ADMIN_TELEGRAM_IDS=$(dotenv_quote "$ADMIN_TELEGRAM_IDS")
 
 TG_API_ID=${TG_API_ID}
-TG_API_HASH=${TG_API_HASH}
+TG_API_HASH=$(dotenv_quote "$TG_API_HASH")
 
 PROXY_HOST=${PROXY_HOST}
 PROXY_PORT=${PROXY_PORT}
-PROXY_USERNAME=${PROXY_USERNAME}
-PROXY_PASSWORD=${PROXY_PASSWORD}
+PROXY_USERNAME=$(dotenv_quote "$PROXY_USERNAME")
+PROXY_PASSWORD=$(dotenv_quote "$PROXY_PASSWORD")
 
 WORKER_CONCURRENCY=${WORKER_CONCURRENCY}
 ALLOW_DEV_LOGIN=false

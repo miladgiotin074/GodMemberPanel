@@ -33,6 +33,22 @@ function required(name: string, fallback?: string): string {
   return v.trim();
 }
 
+/** BotFather tokens look like 123456789:AA... — strip quotes/spaces users often paste. */
+function cleanBotToken(raw: string): string {
+  let token = raw.trim();
+  if (
+    (token.startsWith('"') && token.endsWith('"')) ||
+    (token.startsWith("'") && token.endsWith("'"))
+  ) {
+    token = token.slice(1, -1).trim();
+  }
+  token = token.replace(/\s+/g, "");
+  if (token.toLowerCase().startsWith("bot") && /^\d+:/.test(token.slice(3))) {
+    token = token.slice(3);
+  }
+  return token;
+}
+
 export const config = {
   port: Number(process.env.API_PORT || 4000),
   host: process.env.API_HOST || "0.0.0.0",
@@ -45,7 +61,7 @@ export const config = {
     "postgresql://gmp:gmp@localhost:5432/god_member_panel?schema=public",
   ),
   redisUrl: required("REDIS_URL", "redis://127.0.0.1:6379"),
-  botToken: required("BOT_TOKEN", ""),
+  botToken: cleanBotToken(required("BOT_TOKEN", "")),
   botUsername: required("BOT_USERNAME", ""),
   adminTelegramIds: (process.env.ADMIN_TELEGRAM_IDS || "")
     .split(",")
