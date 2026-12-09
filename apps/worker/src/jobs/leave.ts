@@ -1,5 +1,5 @@
 import { prisma } from "@gmp/db";
-import { accountFailureStatus, RUNNABLE_ORDER_STATUSES, TG_ERROR_FA, tgError, type LeaveGroupJobPayload, type OrderStatus } from "@gmp/shared";
+import { accountFailureStatus, TG_ERROR_FA, tgError, type LeaveGroupJobPayload } from "@gmp/shared";
 import { closeMtClient, connectAccount, createMtClient } from "../lib/teleproto";
 import { acquireAccountLock, releaseAccountLock } from "../lib/locks";
 import { redis } from "../lib/redis";
@@ -9,13 +9,18 @@ import { logOrder } from "../lib/progress";
 class RetryLater extends Error {}
 
 /**
- * Leave the group of a finished order. Throws RetryLater (BullMQ backs off and
- * retries) while the account is busy or Telegram is unreachable.
+ * Take an account out of an order's group when its own leave right after its
+ * turn did not go through (or the order was cancelled / deleted). Throws
+ * RetryLater (BullMQ backs off and retries) while the account is busy or
+ * Telegram is unreachable. Holding the account lock means it is not inviting.
  */
 export async function processLeaveGroup({ accountId, orderId, groupLink }: LeaveGroupJobPayload) {
-  const order = await prisma.order.findUnique({ where: { id: orderId }, select: { status: true } });
-  // Resumed / retried meanwhile — the account may be needed again
-  if (order && (RUNNABLE_ORDER_STATUSES.includes(order.status as OrderStatus) || order.status === "PAUSED")) return;
+  const order = await prisma.order.findUnique({ where: { id: orderId }, select: { id: true } });
+  if (order) {
+    // Already out (left by the worker), or a group the account was in before the order
+    const oa = await prisma.orderAccount.findFirst({ where: { orderId, accountId }, select: { leftAt: true, joinedByUs: true } });
+    if (!oa || oa.leftAt || !oa.joinedByUs) return;
+  }
 
   const account = await prisma.account.findUnique({ where: { id: accountId } });
   if (!account || account.status === "DEAD_SESSION" || account.status === "BANNED") return;

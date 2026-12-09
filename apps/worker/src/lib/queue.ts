@@ -44,7 +44,7 @@ export async function scheduleGroupLeave(orderId: string, opts: { groupLink?: st
     if (!order) return 0;
     groupLink = order.groupLink;
     const rows = await prisma.orderAccount.findMany({
-      where: { orderId, joinedByUs: true, joinedAt: { not: null }, leftAt: null },
+      where: { orderId, joinedByUs: true, leftAt: null },
       select: { accountId: true },
     });
     accountIds = rows.map((r) => r.accountId);

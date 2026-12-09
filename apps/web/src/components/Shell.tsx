@@ -78,6 +78,9 @@ export const reasonLabel: Record<string, string> = {
   INPUT_USER_DEACTIVATED: "اکانت حذف شده",
   USER_KICKED: "از گروه اخراج شده",
   USER_ALREADY_PARTICIPANT: "از قبل عضو است",
+  INVITE_ADMIN_ONLY: "فقط ادمین می‌تواند عضو اضافه کند",
+  MAX_ATTEMPTS: "بعد از چند تلاش نتیجه نداد",
+  TIMEOUT: "پاسخ تلگرام دیر رسید",
 };
 
 export function reasonText(code?: string | null) {

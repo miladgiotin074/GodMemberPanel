@@ -20,7 +20,7 @@ export const accountHealthQueue = new Queue<AccountHealthJobPayload | LeaveGroup
 /** Accounts that joined the order's group for it and are still inside. */
 export async function joinedAccountsOf(orderId: string) {
   const rows = await prisma.orderAccount.findMany({
-    where: { orderId, joinedByUs: true, joinedAt: { not: null }, leftAt: null },
+    where: { orderId, joinedByUs: true, leftAt: null },
     select: { accountId: true },
   });
   return rows.map((r) => r.accountId);

@@ -17,6 +17,18 @@ export function codeError(code: string, message: string) {
   return Object.assign(new Error(message), { errorMessage: code });
 }
 
+/**
+ * Can this account add members here? Channels only let admins add, and a group
+ * may forbid members from adding people. Returns an error code or null.
+ * Admin / creator status is only known for groups the account is inside.
+ */
+export function inviteBlockReason(entity: GroupEntity): string | null {
+  if (entity.creator || entity.adminRights?.inviteUsers) return null;
+  if (entity instanceof Api.Channel && entity.broadcast) return "INVITE_ADMIN_ONLY";
+  if (entity.defaultBannedRights?.inviteUsers) return "INVITE_ADMIN_ONLY";
+  return null;
+}
+
 /** Pick the usable group out of a chats list (a migrated basic group points to its supergroup). */
 export function pickGroup(chats: Api.TypeChat[] | undefined): GroupEntity | null {
   const list = chats ?? [];
@@ -30,7 +42,10 @@ export function pickGroup(chats: Api.TypeChat[] | undefined): GroupEntity | null
   return null;
 }
 
-async function joinByHash(client: TelegramClient, hash: string): Promise<JoinedGroup> {
+/** Set once a join request went out: a timeout after that may still have joined. */
+type JoinState = { sent: boolean };
+
+async function joinByHash(client: TelegramClient, hash: string, state: JoinState): Promise<JoinedGroup> {
   // Already inside? CheckChatInvite answers without joining (no join action spent)
   const before = await mtCall(client, new Api.messages.CheckChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
   if (before instanceof Api.ChatInviteAlready) {
@@ -40,7 +55,12 @@ async function joinByHash(client: TelegramClient, hash: string): Promise<JoinedG
   if (before instanceof Api.ChatInvite && before.requestNeeded) {
     throw codeError("INVITE_REQUEST_SENT", "Joining this group needs admin approval");
   }
+  // A channel (not a group): only its admins can add people — don't spend a join on it
+  if (before instanceof Api.ChatInvite && before.broadcast && !before.megagroup) {
+    throw codeError("INVITE_ADMIN_ONLY", "The link is a channel; only admins can add members");
+  }
   try {
+    state.sent = true;
     const updates = await mtCall(client, new Api.messages.ImportChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
     const entity = pickGroup((updates as { chats?: Api.TypeChat[] }).chats);
     if (entity) return { entity, joinedNow: true };
@@ -65,12 +85,16 @@ async function resolvePublicGroup(client: TelegramClient, username: string): Pro
   return entity;
 }
 
-async function joinByUsername(client: TelegramClient, username: string): Promise<JoinedGroup> {
+async function joinByUsername(client: TelegramClient, username: string, state: JoinState): Promise<JoinedGroup> {
   const entity = await resolvePublicGroup(client, username);
   if (entity instanceof Api.Chat) return { entity, joinedNow: false };
   // ResolveUsername tells us whether this account is already inside
   if (!entity.left) return { entity, joinedNow: false };
+  // Not a member yet: check before joining whether members may add people at all
+  const blocked = inviteBlockReason(entity);
+  if (blocked) throw codeError(blocked, "Only admins can add members to this group");
   try {
+    state.sent = true;
     const updates = await mtCall(client, new Api.channels.JoinChannel({ channel: entity }), { timeout: RPC_TIMEOUT_MS });
     return { entity: pickGroup((updates as { chats?: Api.TypeChat[] }).chats) ?? entity, joinedNow: true };
   } catch (err) {
@@ -79,22 +103,37 @@ async function joinByUsername(client: TelegramClient, username: string): Promise
   }
 }
 
-export async function joinGroup(client: TelegramClient, link: string): Promise<JoinedGroup> {
+export async function joinGroup(client: TelegramClient, link: string, state: JoinState = { sent: false }): Promise<JoinedGroup> {
   const parsed = parseGroupLink(link);
-  if (parsed.hash) return joinByHash(client, parsed.hash);
-  if (parsed.username) return joinByUsername(client, parsed.username);
+  if (parsed.hash) return joinByHash(client, parsed.hash, state);
+  if (parsed.username) return joinByUsername(client, parsed.username, state);
   throw codeError("LINK_INVALID", "Invalid group link");
 }
 
-export async function joinWithRetries(client: TelegramClient, link: string, retries: number) {
+/** Was the account possibly put into the group by a join whose answer never came? */
+export function joinMaybeDone(err: unknown) {
+  return Boolean((err as { joinMaybeDone?: boolean } | null)?.joinMaybeDone);
+}
+
+export async function joinWithRetries(client: TelegramClient, link: string, retries: number): Promise<JoinedGroup> {
+  // Shared across tries: "already a member" after an unanswered join request means we joined
+  const state: JoinState = { sent: false };
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    const sentBefore = state.sent;
     try {
-      return await joinGroup(client, link);
+      const res = await joinGroup(client, link, state);
+      return { ...res, joinedNow: res.joinedNow || sentBefore };
     } catch (err) {
       lastErr = err;
+      const transient = isTransientError(tgError(err));
       // Only connection hiccups are worth retrying right away
-      if (!isTransientError(tgError(err)) || attempt === retries) throw err;
+      if (!transient || attempt === retries) {
+        if (state.sent && transient && err && typeof err === "object") {
+          (err as { joinMaybeDone?: boolean }).joinMaybeDone = true;
+        }
+        throw err;
+      }
       await sleep(3000 * (attempt + 1));
     }
   }

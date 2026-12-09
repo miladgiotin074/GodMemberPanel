@@ -146,4 +146,6 @@ export const TG_ERROR_FA: Record<string, string> = {
   USER_BANNED_IN_CHANNEL: "اکانت در گروه محدود شده",
   TIMEOUT: "پاسخ تلگرام دیر رسید",
   CONTACT_LIMIT: "سقف افزودن مخاطب پر شد",
+  INVITE_ADMIN_ONLY: "در این گروه/کانال فقط ادمین‌ها می‌توانند عضو اضافه کنند",
+  MAX_ATTEMPTS: "بعد از چند تلاش نتیجه‌ای نگرفت",
 };

@@ -22,6 +22,7 @@ import {
   SheetAction,
   Skeleton,
   Stat,
+  statusLabel,
 } from "@/components/Shell";
 import { toast } from "@/components/Toast";
 import { useOrderStream } from "@/hooks/useOrderStream";
@@ -395,8 +396,18 @@ export default function OrderDetailPage() {
         {!!order.accounts.length && (
           <Card>
             {order.accounts.map((row, i) => {
-              const working = row.joinedAt && !row.leftAt && live;
-              const tone = row.skipped ? "DISABLED" : working ? "RUNNING" : row.account.status;
+              const inGroup = Boolean(row.joinedAt && !row.leftAt);
+              const working = inGroup && live;
+              const tone = row.skipped ? "DISABLED" : working ? "RUNNING" : inGroup ? "PAUSED" : row.account.status;
+              const badge = row.skipped
+                ? "کنار گذاشته"
+                : working
+                  ? "در گروه"
+                  : inGroup
+                    ? "در انتظار خروج"
+                    : row.leftAt
+                      ? "خارج شد"
+                      : statusLabel[row.account.status] || row.account.status;
               return (
                 <div
                   key={row.id}
@@ -410,7 +421,7 @@ export default function OrderDetailPage() {
                       {faNum(row.inviteCount)} دعوت{row.skipReason ? ` · ${reasonText(row.skipReason)}` : ""}
                     </div>
                   </div>
-                  <Badge tone={tone}>{row.skipped ? "کنار گذاشته" : working ? "در حال کار" : row.account.status}</Badge>
+                  <Badge tone={tone}>{badge}</Badge>
                 </div>
               );
             })}

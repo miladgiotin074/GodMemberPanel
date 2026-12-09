@@ -173,13 +173,15 @@ model OrderTarget {
   value     String
   kind      TargetKind
   status    InviteResultStatus   @default(PENDING)
+  /// Tries that ended without a result (timeouts, unknown errors); retried targets go to the back
+  attempts  Int                  @default(0)
   createdAt DateTime             @default(now())
 
   order   Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
   invites InviteResult[]
 
   @@unique([orderId, value])
-  @@index([orderId, status])
+  @@index([orderId, status, attempts, createdAt, id])
 }
 
 model OrderAccount {

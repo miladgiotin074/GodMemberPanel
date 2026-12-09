@@ -304,6 +304,8 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
         reopened = r.count;
       }
       await tx.orderTarget.updateMany({ where: { orderId: id, status: "CLAIMED" }, data: { status: "PENDING" } });
+      // A fresh start for every open target (tries without a result are counted again)
+      await tx.orderTarget.updateMany({ where: { orderId: id, status: "PENDING" }, data: { attempts: 0 } });
       const pending = await tx.orderTarget.count({ where: { orderId: id, status: "PENDING" } });
       if (!pending) return { pending, reopened };
 
