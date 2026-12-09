@@ -1,7 +1,9 @@
-# نصب یک‌خطی روی اوبونتو
+# نصب روی اوبونتو
+
+**درست (تعاملی):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/miladgiotin074/GodMemberPanel/main/install-ubuntu.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/miladgiotin074/GodMemberPanel/main/install-ubuntu.sh -o /tmp/gmp-install.sh && sudo bash /tmp/gmp-install.sh
 ```
 
-اسکریپت خودش پیش‌نیازها را نصب می‌کند، اطلاعات لازم را می‌پرسد و اپ را با PM2 دائمی بالا می‌آورد.
+`curl | bash` را استفاده نکن — ورودی سوال‌ها کار نمی‌کند.

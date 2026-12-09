@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # God Member Panel — one-shot Ubuntu bootstrap
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install-ubuntu.sh | bash
-# Or:
-#   bash install-ubuntu.sh
+# Correct usage (interactive prompts need a real TTY):
+#   curl -fsSL https://raw.githubusercontent.com/miladgiotin074/GodMemberPanel/main/install-ubuntu.sh -o /tmp/gmp-install.sh && sudo bash /tmp/gmp-install.sh
+# Avoid: curl ... | bash   (stdin is the script pipe — prompts will hang/fail)
 set -euo pipefail
 
 APP_NAME="god-member-panel"
 APP_DIR="${APP_DIR:-/opt/$APP_NAME}"
-REPO_URL="${REPO_URL:-}"
+REPO_URL="${REPO_URL:-https://github.com/miladgiotin074/GodMemberPanel.git}"
 NODE_MAJOR=20
 BRANCH="${BRANCH:-main}"
+INPUT_FD=0
 
 RED='\033[0;31m';GREEN='\033[0;32m';YELLOW='\033[1;33m'
 NC='\033[0m'
@@ -22,6 +22,17 @@ die()  { echo -e "${RED}[x]${NC} $*"; exit 1; }
 need_root() {
   if [[ "${EUID}" -ne 0 ]]; then
     die "Run as root: sudo bash install-ubuntu.sh"
+  fi
+}
+
+# If started via curl|bash, reopen prompts on the real terminal
+ensure_tty_input() {
+  if [[ ! -t 0 ]] && [[ -r /dev/tty ]]; then
+    exec </dev/tty
+    INPUT_FD=0
+    warn "Reopened /dev/tty for interactive prompts (do not use curl|bash next time)."
+  elif [[ ! -t 0 ]]; then
+    die "No interactive TTY. Run:\n  curl -fsSL https://raw.githubusercontent.com/miladgiotin074/GodMemberPanel/main/install-ubuntu.sh -o /tmp/gmp-install.sh && sudo bash /tmp/gmp-install.sh"
   fi
 }
 
@@ -40,12 +51,18 @@ prompt() {
 }
 
 prompt_secret() {
-  local var="$1" msg="$2"
+  local var="$1" msg="$2" def="${3:-}"
   local val=""
-  while [[ -z "${val}" ]]; do
-    read -r -s -p "$msg: " val || true
+  if [[ -n "$def" ]]; then
+    read -r -s -p "$msg [hidden default]: " val || true
     echo
-  done
+    val="${val:-$def}"
+  else
+    while [[ -z "${val}" ]]; do
+      read -r -s -p "$msg: " val || true
+      echo
+    done
+  fi
   printf -v "$var" '%s' "$val"
 }
 
@@ -262,16 +279,15 @@ EOF
 
 main() {
   need_root
+  ensure_tty_input
   echo
   echo "=== God Member Panel — Ubuntu installer ==="
   echo
 
-  if [[ -z "${REPO_URL}" ]]; then
-    prompt REPO_URL "GitHub repo URL (https://github.com/USER/REPO.git)"
-  fi
+  prompt REPO_URL "GitHub repo URL" "${REPO_URL}"
 
-  prompt DOMAIN "Public domain for Mini App (e.g. panel.example.com)"
-  prompt PUBLIC_SCHEME "http or https" "https"
+  prompt DOMAIN "Public domain / server IP for Mini App (e.g. panel.example.com or 1.2.3.4)"
+  prompt PUBLIC_SCHEME "http or https (use http if no TLS yet)" "http"
   PUBLIC_WEB_URL="${PUBLIC_SCHEME}://${DOMAIN}"
   PUBLIC_API_URL="${PUBLIC_SCHEME}://${DOMAIN}"
 
@@ -282,8 +298,10 @@ main() {
   prompt_secret TG_API_HASH "Telegram api_hash"
   prompt PROXY_HOST "SOCKS5 proxy host" "127.0.0.1"
   prompt PROXY_PORT "SOCKS5 proxy port" "10808"
-  prompt PROXY_USERNAME "SOCKS5 username (empty ok)" ""
-  prompt PROXY_PASSWORD "SOCKS5 password (empty ok)" ""
+  prompt PROXY_USERNAME "SOCKS5 username (press Enter if none)" "-"
+  prompt PROXY_PASSWORD "SOCKS5 password (press Enter if none)" "-"
+  [[ "$PROXY_USERNAME" == "-" ]] && PROXY_USERNAME=""
+  [[ "$PROXY_PASSWORD" == "-" ]] && PROXY_PASSWORD=""
   prompt WORKER_CONCURRENCY "Worker concurrency" "5"
 
   DB_USER="gmp"
