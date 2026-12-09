@@ -1,7 +1,18 @@
 import { Bot, InlineKeyboard } from "grammy";
+import { SocksProxyAgent } from "socks-proxy-agent";
 import { prisma } from "@gmp/db";
 import { config } from "../config";
 import { findActiveAdmin } from "../lib/auth";
+
+function botProxyAgent() {
+  const auth =
+    config.proxyUsername && config.proxyPassword
+      ? `${encodeURIComponent(config.proxyUsername)}:${encodeURIComponent(config.proxyPassword)}@`
+      : "";
+  const url = `socks5://${auth}${config.proxyHost}:${config.proxyPort}`;
+  console.log(`[bot] using SOCKS5 ${config.proxyHost}:${config.proxyPort}`);
+  return new SocksProxyAgent(url);
+}
 
 let bot: Bot | null = null;
 
@@ -16,7 +27,14 @@ export async function startBot() {
     return null;
   }
 
-  bot = new Bot(token);
+  bot = new Bot(token, {
+    client: {
+      baseFetchConfig: {
+        agent: botProxyAgent(),
+        compress: true,
+      },
+    },
+  });
 
   bot.command("start", async (ctx) => {
     const from = ctx.from;
