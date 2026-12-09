@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# God Member Panel — one-shot Ubuntu bootstrap
-# Correct usage (interactive prompts need a real TTY):
+# God Member Panel — install or update
+# First run asks for secrets. Every later run updates code, rebuilds, and restarts.
 #   curl -fsSL https://raw.githubusercontent.com/miladgiotin074/GodMemberPanel/main/install-ubuntu.sh -o /tmp/gmp-install.sh && sudo bash /tmp/gmp-install.sh
-# Avoid: curl ... | bash   (stdin is the script pipe — prompts will hang/fail)
+# Avoid: curl ... | bash   (stdin is the script pipe — the first-run prompts will hang)
 set -euo pipefail
 
 APP_NAME="god-member-panel"
@@ -83,9 +83,26 @@ install_packages() {
     apt-get install -y nodejs
   fi
 
-  npm install -g pm2@latest
-  systemctl enable --now redis-server
-  systemctl enable --now postgresql
+  if ! command -v pm2 >/dev/null 2>&1; then
+    npm install -g pm2@latest
+  fi
+  systemctl enable --now postgresql || warn "PostgreSQL service did not start"
+  systemctl enable --now redis-server || warn "Redis service did not start"
+}
+
+ensure_packages() {
+  if command -v node >/dev/null 2>&1 \
+    && command -v psql >/dev/null 2>&1 \
+    && command -v nginx >/dev/null 2>&1 \
+    && command -v redis-server >/dev/null 2>&1 \
+    && command -v git >/dev/null 2>&1 \
+    && command -v pm2 >/dev/null 2>&1; then
+    log "System packages already installed"
+    systemctl enable --now postgresql || warn "PostgreSQL service did not start"
+    systemctl enable --now redis-server || warn "Redis service did not start"
+    return
+  fi
+  install_packages
 }
 
 setup_postgres() {
@@ -161,6 +178,62 @@ NEXT_PUBLIC_ALLOW_DEV_LOGIN=false
 EOF
 }
 
+load_env() {
+  set -a
+  # shellcheck disable=SC1091
+  source "$APP_DIR/.env"
+  set +a
+  DOMAIN="${PUBLIC_WEB_URL#*://}"
+  DOMAIN="${DOMAIN%%/*}"
+}
+
+sync_database_password() {
+  local url="${DATABASE_URL}"
+  local rest="${url#postgresql://}"
+  local userpass="${rest%%@*}"
+  local dbuser="${userpass%%:*}"
+  local dbpass="${userpass#*:}"
+  local sqlpass="${dbpass//\'/\'\'}"
+  local afterhost="${rest#*@}"
+  local dbname="${afterhost#*/}"
+  dbname="${dbname%%\?*}"
+
+  log "Checking PostgreSQL login for ${dbuser}..."
+  if ! pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
+    systemctl enable --now postgresql || true
+    pg_ctlcluster 16 main start || true
+  fi
+
+  sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${dbuser}'" | grep -q 1 \
+    || sudo -u postgres psql -c "CREATE USER ${dbuser} WITH PASSWORD '${sqlpass}';"
+  sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${dbname}'" | grep -q 1 \
+    || sudo -u postgres psql -c "CREATE DATABASE ${dbname} OWNER ${dbuser};"
+  sudo -u postgres psql -c "ALTER USER ${dbuser} WITH PASSWORD '${sqlpass}';" >/dev/null
+  sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE ${dbname} TO ${dbuser};" >/dev/null
+  sudo -u postgres psql -d "$dbname" -c "GRANT ALL ON SCHEMA public TO ${dbuser};" >/dev/null
+
+  if ! PGPASSWORD="$dbpass" psql -h 127.0.0.1 -U "$dbuser" -d "$dbname" -c "select 1" >/dev/null; then
+    warn "127.0.0.1:5432 rejected the panel database login."
+    ss -ltnp | grep 5432 || true
+    die "Another program is using port 5432. Stop that Postgres or Docker container, then run this script again."
+  fi
+}
+
+ensure_redis() {
+  if redis-cli ping 2>/dev/null | grep -q PONG; then
+    return
+  fi
+  log "Starting Redis..."
+  systemctl enable --now redis-server || true
+  systemctl restart redis-server || true
+  if ! redis-cli ping 2>/dev/null | grep -q PONG; then
+    warn "Redis is not answering."
+    journalctl -u redis-server -n 30 --no-pager || true
+    ss -ltnp | grep 6379 || true
+    die "Free port 6379 and run this script again."
+  fi
+}
+
 build_app() {
   log "Installing npm dependencies & building..."
   cd "$APP_DIR"
@@ -171,6 +244,11 @@ build_app() {
   node node_modules/typescript/bin/tsc -p packages/db/tsconfig.json
   node node_modules/typescript/bin/tsc -p apps/api/tsconfig.json
   node node_modules/typescript/bin/tsc -p apps/worker/tsconfig.json
+  mkdir -p "$APP_DIR/apps/web"
+  cat > "$APP_DIR/apps/web/.env.local" <<EOF
+NEXT_PUBLIC_API_URL=${PUBLIC_API_URL}
+NEXT_PUBLIC_ALLOW_DEV_LOGIN=false
+EOF
   (cd apps/web && node ../../node_modules/next/dist/bin/next build)
 }
 
@@ -213,8 +291,12 @@ server {
 EOF
   ln -sfn "/etc/nginx/sites-available/${APP_NAME}" "/etc/nginx/sites-enabled/${APP_NAME}"
   rm -f /etc/nginx/sites-enabled/default
-  nginx -t
-  systemctl reload nginx
+  if nginx -t; then
+    systemctl enable nginx || true
+    systemctl reload nginx || systemctl restart nginx || warn "Nginx did not reload. Port 80 may belong to another program."
+  else
+    warn "Nginx config test failed. The app can still run on ports 3000 and 4000."
+  fi
 }
 
 setup_pm2() {
@@ -225,12 +307,20 @@ setup_pm2() {
   source "$APP_DIR/.env"
   set +a
   export NODE_ENV=production
-  pm2 delete all >/dev/null 2>&1 || true
+  pm2 delete gmp-api >/dev/null 2>&1 || true
+  pm2 delete gmp-worker >/dev/null 2>&1 || true
+  pm2 delete gmp-web >/dev/null 2>&1 || true
   pm2 start "$APP_DIR/apps/api/dist/index.js" --name gmp-api --cwd "$APP_DIR/apps/api"
   pm2 start "$APP_DIR/apps/worker/dist/index.js" --name gmp-worker --cwd "$APP_DIR/apps/worker"
   pm2 start "$APP_DIR/node_modules/next/dist/bin/next" --name gmp-web --cwd "$APP_DIR/apps/web" -- start -H 127.0.0.1 -p 3000
   pm2 save
   pm2 startup systemd -u root --hp /root | tail -n 1 | bash || true
+  sleep 3
+  echo -n "API  :4000/health -> "
+  curl -sS -m 5 http://127.0.0.1:4000/health || echo FAIL
+  echo
+  echo -n "WEB  :3000        -> "
+  curl -sS -m 5 -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3000/ || echo FAIL
 }
 
 print_summary() {
@@ -249,7 +339,7 @@ ${GREEN}========================================${NC}
    pm2 status
    pm2 logs
    pm2 restart all
-   cd ${APP_DIR} && git pull && bash install-ubuntu.sh   # re-run after update
+   curl -fsSL https://raw.githubusercontent.com/miladgiotin074/GodMemberPanel/main/install-ubuntu.sh -o /tmp/gmp-install.sh && sudo bash /tmp/gmp-install.sh
 
  Next:
    1) Point DNS A record of ${DOMAIN} to this server
@@ -260,10 +350,38 @@ ${GREEN}========================================${NC}
 EOF
 }
 
+pull_latest() {
+  log "Updating code in ${APP_DIR}..."
+  git -C "$APP_DIR" fetch origin
+  git -C "$APP_DIR" checkout "$BRANCH"
+  git -C "$APP_DIR" reset --hard "origin/${BRANCH}"
+}
+
+deploy_release() {
+  pull_latest
+  load_env
+  sync_database_password
+  ensure_redis
+  build_app
+  setup_nginx "$DOMAIN"
+  setup_pm2
+  print_summary
+}
+
 main() {
   need_root
-  ensure_tty_input
   echo
+  echo "=== GMP installer v6 ==="
+  if [[ -f "$APP_DIR/.env" && -d "$APP_DIR/.git" ]]; then
+    echo "=== God Member Panel — update ==="
+    echo
+    log "Existing install found. Updating without questions."
+    ensure_packages
+    deploy_release
+    exit 0
+  fi
+
+  ensure_tty_input
   echo "=== God Member Panel — Ubuntu installer ==="
   echo
 
@@ -297,10 +415,7 @@ main() {
   setup_postgres "$DB_USER" "$DB_PASS" "$DB_NAME"
   clone_or_update "$REPO_URL"
   write_env
-  build_app
-  setup_nginx "$DOMAIN"
-  setup_pm2
-  print_summary
+  deploy_release
 }
 
 main "$@"
