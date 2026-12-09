@@ -12,7 +12,7 @@ function loadEnv() {
   ];
   for (const p of candidates) {
     if (fs.existsSync(p)) {
-      dotenv.config({ path: p, override: false });
+      dotenv.config({ path: p, override: true });
       return p;
     }
   }
