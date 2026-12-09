@@ -6,7 +6,7 @@ set -euo pipefail
 APP_DIR="${APP_DIR:-/opt/god-member-panel}"
 cd "$APP_DIR"
 
-echo "=== GMP repair ==="
+echo "=== GMP repair v5 ==="
 echo "[1] git pull"
 git fetch --all
 git reset --hard origin/main
@@ -40,46 +40,14 @@ NEXT_PUBLIC_ALLOW_DEV_LOGIN=false
 EOF
 (cd apps/web && node ../../node_modules/next/dist/bin/next build)
 
-echo "[4] recreate PM2 apps"
-# Filename MUST contain "ecosystem.config" or PM2 runs the file as a script
-# instead of launching the apps inside it.
-cat > "$APP_DIR/ecosystem.config.cjs" <<EOF
-module.exports = {
-  apps: [
-    {
-      name: "gmp-api",
-      cwd: "${APP_DIR}/apps/api",
-      script: "dist/index.js",
-      instances: 1,
-      autorestart: true,
-      max_memory_restart: "512M",
-      env: { NODE_ENV: "production" },
-    },
-    {
-      name: "gmp-worker",
-      cwd: "${APP_DIR}/apps/worker",
-      script: "dist/index.js",
-      instances: 1,
-      autorestart: true,
-      max_memory_restart: "512M",
-      env: { NODE_ENV: "production" },
-    },
-    {
-      name: "gmp-web",
-      cwd: "${APP_DIR}/apps/web",
-      script: "${APP_DIR}/node_modules/next/dist/bin/next",
-      args: "start -p 3000 -H 0.0.0.0",
-      instances: 1,
-      autorestart: true,
-      max_memory_restart: "512M",
-      env: { NODE_ENV: "production", PORT: "3000", HOSTNAME: "0.0.0.0" },
-    },
-  ],
-};
-EOF
-
+echo "[4] start api / worker / web directly"
+# Do NOT `pm2 start ecosystem*.cjs` on this server: PM2 executes that file as
+# one process named ecosystem.production and never opens ports 3000/4000.
+export NODE_ENV=production
 pm2 delete all >/dev/null 2>&1 || true
-pm2 start "$APP_DIR/ecosystem.config.cjs"
+pm2 start "$APP_DIR/apps/api/dist/index.js" --name gmp-api --cwd "$APP_DIR/apps/api"
+pm2 start "$APP_DIR/apps/worker/dist/index.js" --name gmp-worker --cwd "$APP_DIR/apps/worker"
+pm2 start "$APP_DIR/node_modules/next/dist/bin/next" --name gmp-web --cwd "$APP_DIR/apps/web" -- start -H 127.0.0.1 -p 3000
 pm2 save
 
 echo "[5] local health"

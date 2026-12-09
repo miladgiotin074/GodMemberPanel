@@ -211,41 +211,15 @@ EOF
 setup_pm2() {
   log "Starting services with PM2..."
   cd "$APP_DIR"
-  cat > "$APP_DIR/ecosystem.config.cjs" <<EOF
-module.exports = {
-  apps: [
-    {
-      name: "gmp-api",
-      cwd: "${APP_DIR}/apps/api",
-      script: "dist/index.js",
-      instances: 1,
-      autorestart: true,
-      max_restarts: 20,
-      env: { NODE_ENV: "production" },
-    },
-    {
-      name: "gmp-worker",
-      cwd: "${APP_DIR}/apps/worker",
-      script: "dist/index.js",
-      instances: 1,
-      autorestart: true,
-      max_restarts: 20,
-      env: { NODE_ENV: "production" },
-    },
-    {
-      name: "gmp-web",
-      cwd: "${APP_DIR}/apps/web",
-      script: "${APP_DIR}/node_modules/next/dist/bin/next",
-      args: "start -p 3000 -H 0.0.0.0",
-      instances: 1,
-      autorestart: true,
-      env: { NODE_ENV: "production" },
-    },
-  ],
-};
-EOF
+  set -a
+  # shellcheck disable=SC1091
+  source "$APP_DIR/.env"
+  set +a
+  export NODE_ENV=production
   pm2 delete all >/dev/null 2>&1 || true
-  pm2 start "$APP_DIR/ecosystem.config.cjs"
+  pm2 start "$APP_DIR/apps/api/dist/index.js" --name gmp-api --cwd "$APP_DIR/apps/api"
+  pm2 start "$APP_DIR/apps/worker/dist/index.js" --name gmp-worker --cwd "$APP_DIR/apps/worker"
+  pm2 start "$APP_DIR/node_modules/next/dist/bin/next" --name gmp-web --cwd "$APP_DIR/apps/web" -- start -H 127.0.0.1 -p 3000
   pm2 save
   pm2 startup systemd -u root --hp /root | tail -n 1 | bash || true
 }
