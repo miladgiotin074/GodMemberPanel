@@ -4,7 +4,20 @@ import { config } from "../config";
 
 export async function ensureSettings() {
   const existing = await prisma.settings.findUnique({ where: { id: 1 } });
-  if (existing) return existing;
+  if (existing) {
+    // Keep DB api/proxy in sync with .env when still empty
+    const patch: Record<string, unknown> = {};
+    if ((!existing.apiId || existing.apiId === 0) && config.tgApiId) patch.apiId = config.tgApiId;
+    if (!existing.apiHash && config.tgApiHash) patch.apiHash = config.tgApiHash;
+    if (existing.proxyHost === DEFAULT_PROXY.host && config.proxyHost) {
+      patch.proxyHost = config.proxyHost;
+      patch.proxyPort = config.proxyPort;
+    }
+    if (Object.keys(patch).length) {
+      return prisma.settings.update({ where: { id: 1 }, data: patch });
+    }
+    return existing;
+  }
 
   return prisma.settings.create({
     data: {

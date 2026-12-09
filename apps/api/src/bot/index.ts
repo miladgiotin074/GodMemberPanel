@@ -10,39 +10,47 @@ export function getBot() {
 }
 
 export async function startBot() {
-  if (!config.botToken) {
+  const token = (config.botToken || "").trim();
+  if (!token) {
     console.warn("[bot] BOT_TOKEN missing — bot disabled");
     return null;
   }
 
-  bot = new Bot(config.botToken);
+  bot = new Bot(token);
 
   bot.command("start", async (ctx) => {
     const from = ctx.from;
     if (!from) return;
 
-    const admin = await findActiveAdmin(from.id);
-    if (!admin) {
+    try {
+      const admin = await findActiveAdmin(from.id);
+      if (!admin) {
+        await ctx.reply(
+          "دسترسی ندارید.\nاین پنل فقط برای ادمین‌های مجاز است.\nTelegram ID شما: `" +
+            from.id +
+            "`",
+          { parse_mode: "Markdown" },
+        );
+        return;
+      }
+
+      const keyboard = new InlineKeyboard().webApp("باز کردن پنل", config.publicWebUrl);
+
       await ctx.reply(
-        "دسترسی ندارید.\nاین پنل فقط برای ادمین‌های مجاز است.\nTelegram ID شما: `" +
-          from.id +
-          "`",
-        { parse_mode: "Markdown" },
+        `سلام ${admin.displayName || from.first_name || "ادمین"}\n\n` +
+          `به پنل مدیریت دعوت تلگرام خوش آمدید.\n` +
+          `از دکمه زیر مینی‌اپ را باز کنید.\n\n` +
+          `آدرس پنل: ${config.publicWebUrl}`,
+        { reply_markup: keyboard },
       );
-      return;
+    } catch (err) {
+      console.error("[bot] /start error", err);
+      try {
+        await ctx.reply("خطای داخلی. لاگ سرور را بررسی کنید.");
+      } catch {
+        /* ignore */
+      }
     }
-
-    const keyboard = new InlineKeyboard().webApp(
-      "🚀 باز کردن پنل",
-      config.publicWebUrl,
-    );
-
-    await ctx.reply(
-      `سلام ${admin.displayName || from.first_name || "ادمین"} 👋\n\n` +
-        `به پنل مدیریت دعوت تلگرام خوش آمدید.\n` +
-        `از دکمه زیر مینی‌اپ را باز کنید.`,
-      { reply_markup: keyboard },
-    );
   });
 
   bot.command("status", async (ctx) => {
@@ -56,7 +64,7 @@ export async function startBot() {
     ]);
 
     await ctx.reply(
-      `📊 وضعیت سیستم\n\n` +
+      `وضعیت سیستم\n\n` +
         `سفارش در حال اجرا: ${running}\n` +
         `در صف: ${queued}\n` +
         `اکانت فعال: ${activeAccounts}`,
@@ -95,9 +103,23 @@ export async function startBot() {
     console.error("[bot] error", err);
   });
 
-  bot.start({
-    onStart: (info) => console.log(`[bot] @${info.username} started`),
-  });
+  try {
+    const me = await bot.api.getMe();
+    console.log(`[bot] token ok — @${me.username} (id=${me.id})`);
+  } catch (err) {
+    console.error("[bot] BOT_TOKEN invalid or Telegram unreachable", err);
+    bot = null;
+    return null;
+  }
+
+  // Don't await forever — start long-polling in background
+  bot
+    .start({
+      onStart: (info) => console.log(`[bot] polling started as @${info.username}`),
+    })
+    .catch((err) => {
+      console.error("[bot] polling crashed", err);
+    });
 
   return bot;
 }

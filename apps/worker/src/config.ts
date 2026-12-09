@@ -1,8 +1,26 @@
+import fs from "node:fs";
 import path from "node:path";
 import dotenv from "dotenv";
 
-dotenv.config({ path: path.resolve(process.cwd(), "../../.env") });
-dotenv.config();
+function loadEnv() {
+  const candidates = [
+    path.resolve(__dirname, "../../../.env"),
+    path.resolve(__dirname, "../../.env"),
+    path.resolve(process.cwd(), "../../.env"),
+    path.resolve(process.cwd(), ".env"),
+    "/opt/god-member-panel/.env",
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      dotenv.config({ path: p, override: false });
+      return p;
+    }
+  }
+  dotenv.config();
+  return null;
+}
+
+loadEnv();
 
 export const config = {
   redisUrl: process.env.REDIS_URL || "redis://127.0.0.1:6379",
