@@ -1,77 +1,73 @@
 import { Bot, InlineKeyboard } from "grammy";
-import { SocksProxyAgent } from "socks-proxy-agent";
 import { prisma } from "@gmp/db";
 import { config } from "../config";
 import { findActiveAdmin } from "../lib/auth";
 
-function botProxyAgent() {
-  const auth =
-    config.proxyUsername && config.proxyPassword
-      ? `${encodeURIComponent(config.proxyUsername)}:${encodeURIComponent(config.proxyPassword)}@`
-      : "";
-  const url = `socks5://${auth}${config.proxyHost}:${config.proxyPort}`;
-  console.log(`[bot] using SOCKS5 ${config.proxyHost}:${config.proxyPort}`);
-  return new SocksProxyAgent(url);
-}
-
 let bot: Bot | null = null;
+let botState: "disabled" | "down" | "starting" | "polling" = "down";
 
 export function getBot() {
   return bot;
 }
 
+export function getBotState() {
+  return botState;
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function startBot() {
   const token = (config.botToken || "").trim();
   if (!token) {
+    botState = "disabled";
     console.warn("[bot] BOT_TOKEN missing — bot disabled");
     return null;
   }
 
-  bot = new Bot(token, {
-    client: {
-      baseFetchConfig: {
-        agent: botProxyAgent(),
-        compress: true,
-      },
-    },
-  });
+  botState = "starting";
+  void poll(token);
+  return null;
+}
 
-  bot.command("start", async (ctx) => {
+function attachHandlers(instance: Bot) {
+  instance.command("start", async (ctx) => {
     const from = ctx.from;
     if (!from) return;
 
+    const name = from.first_name || "ادمین";
     try {
       const admin = await findActiveAdmin(from.id);
       if (!admin) {
         await ctx.reply(
-          "دسترسی ندارید.\nاین پنل فقط برای ادمین‌های مجاز است.\nTelegram ID شما: `" +
-            from.id +
-            "`",
-          { parse_mode: "Markdown" },
+          `دسترسی ندارید.\nاین پنل فقط برای ادمین‌های مجاز است.\nTelegram ID شما: ${from.id}`,
         );
         return;
       }
 
-      const keyboard = new InlineKeyboard().webApp("باز کردن پنل", config.publicWebUrl);
-
       await ctx.reply(
-        `سلام ${admin.displayName || from.first_name || "ادمین"}\n\n` +
-          `به پنل مدیریت دعوت تلگرام خوش آمدید.\n` +
-          `از دکمه زیر مینی‌اپ را باز کنید.\n\n` +
-          `آدرس پنل: ${config.publicWebUrl}`,
-        { reply_markup: keyboard },
+        `سلام ${admin.displayName || name}\n\n` +
+          `پنل آماده است.\n${config.publicWebUrl}`,
       );
+
+      const keyboard = new InlineKeyboard().webApp("باز کردن پنل", config.publicWebUrl);
+      try {
+        await ctx.reply("از دکمه زیر مینی‌اپ را باز کنید.", { reply_markup: keyboard });
+      } catch (err) {
+        console.error("[bot] webapp button rejected — domain must be set in BotFather", err);
+      }
     } catch (err) {
       console.error("[bot] /start error", err);
       try {
-        await ctx.reply("خطای داخلی. لاگ سرور را بررسی کنید.");
+        await ctx.reply(`سلام ${name}\n${config.publicWebUrl}`);
       } catch {
         /* ignore */
       }
     }
   });
 
-  bot.command("status", async (ctx) => {
+  instance.command("status", async (ctx) => {
     const admin = ctx.from && (await findActiveAdmin(ctx.from.id));
     if (!admin) return ctx.reply("دسترسی ندارید.");
 
@@ -89,7 +85,7 @@ export async function startBot() {
     );
   });
 
-  bot.command("orders", async (ctx) => {
+  instance.command("orders", async (ctx) => {
     const admin = ctx.from && (await findActiveAdmin(ctx.from.id));
     if (!admin) return ctx.reply("دسترسی ندارید.");
 
@@ -111,35 +107,47 @@ export async function startBot() {
     await ctx.reply(`آخرین سفارش‌ها:\n\n${text}`);
   });
 
-  bot.command("help", async (ctx) => {
+  instance.command("help", async (ctx) => {
     await ctx.reply(
       "دستورات:\n/start — باز کردن پنل\n/status — وضعیت سیستم\n/orders — آخرین سفارش‌ها\n/help — راهنما",
     );
   });
 
-  bot.catch((err) => {
-    console.error("[bot] error", err);
+  instance.catch((err) => {
+    console.error("[bot] handler error", err);
   });
+}
 
-  try {
-    const me = await bot.api.getMe();
-    console.log(`[bot] token ok — @${me.username} (id=${me.id})`);
-  } catch (err) {
-    console.error("[bot] BOT_TOKEN invalid or Telegram unreachable", err);
-    bot = null;
-    return null;
+async function poll(token: string) {
+  let delay = 2000;
+  while (true) {
+    const instance = new Bot(token);
+    attachHandlers(instance);
+    bot = instance;
+    try {
+      console.log("[bot] connecting to Telegram Bot API directly");
+      await instance.start({
+        drop_pending_updates: false,
+        onStart: (info) => {
+          botState = "polling";
+          delay = 2000;
+          console.log(`[bot] polling started as @${info.username}`);
+        },
+      });
+      botState = "down";
+      console.warn("[bot] polling stopped");
+    } catch (err) {
+      botState = "down";
+      console.error("[bot] polling failed", err);
+    }
+    try {
+      await instance.stop();
+    } catch {
+      /* ignore */
+    }
+    await sleep(delay);
+    delay = Math.min(delay * 2, 30_000);
   }
-
-  // Don't await forever — start long-polling in background
-  bot
-    .start({
-      onStart: (info) => console.log(`[bot] polling started as @${info.username}`),
-    })
-    .catch((err) => {
-      console.error("[bot] polling crashed", err);
-    });
-
-  return bot;
 }
 
 export async function notifyAdmins(message: string) {

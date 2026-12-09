@@ -11,7 +11,7 @@ import orderRoutes from "./routes/orders";
 import settingsRoutes from "./routes/settings";
 import adminRoutes from "./routes/admins";
 import dashboardRoutes from "./routes/dashboard";
-import { startBot } from "./bot";
+import { getBotState, startBot } from "./bot";
 
 async function main() {
   const app = Fastify({ logger: true });
@@ -25,7 +25,7 @@ async function main() {
   await app.register(jwt, { secret: config.jwtSecret });
   await app.register(authPlugin);
 
-  app.get("/health", async () => ({ ok: true, service: "api" }));
+  app.get("/health", async () => ({ ok: true, service: "api", bot: getBotState() }));
 
   await app.register(authRoutes, { prefix: "/api/auth" });
   await app.register(dashboardRoutes, { prefix: "/api/dashboard" });
