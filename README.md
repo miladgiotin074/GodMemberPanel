@@ -105,7 +105,7 @@ npm run dev:web
 روی سرور تازه:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install-ubuntu.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/miladgiotin074/GodMemberPanel/main/install-ubuntu.sh | sudo bash
 ```
 
 اسکریپت `install-ubuntu.sh` این‌ها را انجام می‌دهد:
