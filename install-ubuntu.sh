@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# God Member Panel — one-shot Ubuntu bootstrap
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install-ubuntu.sh | bash
+# Or:
+#   bash install-ubuntu.sh
+set -euo pipefail
+
+APP_NAME="god-member-panel"
+APP_DIR="${APP_DIR:-/opt/$APP_NAME}"
+REPO_URL="${REPO_URL:-}"
+NODE_MAJOR=20
+BRANCH="${BRANCH:-main}"
+
+RED='\033[0;31m';GREEN='\033[0;32m';YELLOW='\033[1;33m'
+NC='\033[0m'
+
+log()  { echo -e "${GREEN}[+]${NC} $*"; }
+warn() { echo -e "${YELLOW}[!]${NC} $*"; }
+die()  { echo -e "${RED}[x]${NC} $*"; exit 1; }
+
+need_root() {
+  if [[ "${EUID}" -ne 0 ]]; then
+    die "Run as root: sudo bash install-ubuntu.sh"
+  fi
+}
+
+prompt() {
+  local var="$1" msg="$2" def="${3:-}"
+  local val=""
+  if [[ -n "$def" ]]; then
+    read -r -p "$msg [$def]: " val || true
+    val="${val:-$def}"
+  else
+    while [[ -z "${val}" ]]; do
+      read -r -p "$msg: " val || true
+    done
+  fi
+  printf -v "$var" '%s' "$val"
+}
+
+prompt_secret() {
+  local var="$1" msg="$2"
+  local val=""
+  while [[ -z "${val}" ]]; do
+    read -r -s -p "$msg: " val || true
+    echo
+  done
+  printf -v "$var" '%s' "$val"
+}
+
+rand_hex() {
+  openssl rand -hex 32
+}
+
+install_packages() {
+  log "Updating apt & installing system packages..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -y
+  apt-get install -y curl ca-certificates gnupg git build-essential \
+    redis-server postgresql postgresql-contrib nginx ufw openssl
+
+  if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/v//;s/\..*//')" -lt "$NODE_MAJOR" ]]; then
+    log "Installing Node.js ${NODE_MAJOR}.x..."
+    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash -
+    apt-get install -y nodejs
+  fi
+
+  npm install -g pm2@latest
+  systemctl enable --now redis-server
+  systemctl enable --now postgresql
+}
+
+setup_postgres() {
+  local db_user="$1" db_pass="$2" db_name="$3"
+  log "Configuring PostgreSQL..."
+  sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${db_user}'" | grep -q 1 \
+    || sudo -u postgres psql -c "CREATE USER ${db_user} WITH PASSWORD '${db_pass}';"
+  sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${db_name}'" | grep -q 1 \
+    || sudo -u postgres psql -c "CREATE DATABASE ${db_name} OWNER ${db_user};"
+  sudo -u postgres psql -c "ALTER USER ${db_user} WITH PASSWORD '${db_pass}';" >/dev/null
+  sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE ${db_name} TO ${db_user};" >/dev/null
+}
+
+clone_or_update() {
+  local url="$1"
+  if [[ -d "$APP_DIR/.git" ]]; then
+    log "Updating existing repo in $APP_DIR..."
+    git -C "$APP_DIR" fetch --all
+    git -C "$APP_DIR" checkout "$BRANCH"
+    git -C "$APP_DIR" pull --ff-only origin "$BRANCH" || true
+  else
+    log "Cloning into $APP_DIR..."
+    mkdir -p "$(dirname "$APP_DIR")"
+    git clone --branch "$BRANCH" "$url" "$APP_DIR"
+  fi
+}
+
+write_env() {
+  local env_file="$APP_DIR/.env"
+  cat > "$env_file" <<EOF
+DATABASE_URL=${DATABASE_URL}
+REDIS_URL=redis://127.0.0.1:6379
+
+API_PORT=4000
+API_HOST=0.0.0.0
+JWT_SECRET=${JWT_SECRET}
+CORS_ORIGIN=${PUBLIC_WEB_URL}
+PUBLIC_API_URL=${PUBLIC_API_URL}
+PUBLIC_WEB_URL=${PUBLIC_WEB_URL}
+
+BOT_TOKEN=${BOT_TOKEN}
+BOT_USERNAME=${BOT_USERNAME}
+ADMIN_TELEGRAM_IDS=${ADMIN_TELEGRAM_IDS}
+
+TG_API_ID=${TG_API_ID}
+TG_API_HASH=${TG_API_HASH}
+
+PROXY_HOST=${PROXY_HOST}
+PROXY_PORT=${PROXY_PORT}
+PROXY_USERNAME=${PROXY_USERNAME}
+PROXY_PASSWORD=${PROXY_PASSWORD}
+
+WORKER_CONCURRENCY=${WORKER_CONCURRENCY}
+ALLOW_DEV_LOGIN=false
+NEXT_PUBLIC_API_URL=${PUBLIC_API_URL}
+NEXT_PUBLIC_ALLOW_DEV_LOGIN=false
+EOF
+  chmod 600 "$env_file"
+
+  mkdir -p "$APP_DIR/apps/web"
+  cat > "$APP_DIR/apps/web/.env.local" <<EOF
+NEXT_PUBLIC_API_URL=${PUBLIC_API_URL}
+NEXT_PUBLIC_ALLOW_DEV_LOGIN=false
+EOF
+}
+
+build_app() {
+  log "Installing npm dependencies & building..."
+  cd "$APP_DIR"
+  npm install --no-fund --no-audit
+  node node_modules/prisma/build/index.js generate --schema packages/db/prisma/schema.prisma
+  node scripts/with-env.js node node_modules/prisma/build/index.js db push --schema packages/db/prisma/schema.prisma --accept-data-loss
+  node node_modules/typescript/bin/tsc -p packages/shared/tsconfig.json
+  node node_modules/typescript/bin/tsc -p packages/db/tsconfig.json
+  node node_modules/typescript/bin/tsc -p apps/api/tsconfig.json
+  node node_modules/typescript/bin/tsc -p apps/worker/tsconfig.json
+  (cd apps/web && node ../../node_modules/next/dist/bin/next build)
+}
+
+setup_nginx() {
+  local domain="$1"
+  log "Configuring Nginx reverse proxy for ${domain}..."
+  cat > "/etc/nginx/sites-available/${APP_NAME}" <<EOF
+server {
+    listen 80;
+    server_name ${domain};
+
+    client_max_body_size 32m;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:4000/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+
+    location /health {
+        proxy_pass http://127.0.0.1:4000/health;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3000/;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
+  ln -sfn "/etc/nginx/sites-available/${APP_NAME}" "/etc/nginx/sites-enabled/${APP_NAME}"
+  rm -f /etc/nginx/sites-enabled/default
+  nginx -t
+  systemctl reload nginx
+}
+
+setup_pm2() {
+  log "Starting services with PM2..."
+  cd "$APP_DIR"
+  cat > "$APP_DIR/ecosystem.production.cjs" <<EOF
+module.exports = {
+  apps: [
+    {
+      name: "gmp-api",
+      cwd: "${APP_DIR}/apps/api",
+      script: "dist/index.js",
+      instances: 1,
+      autorestart: true,
+      max_restarts: 20,
+      env: { NODE_ENV: "production" },
+    },
+    {
+      name: "gmp-worker",
+      cwd: "${APP_DIR}/apps/worker",
+      script: "dist/index.js",
+      instances: 1,
+      autorestart: true,
+      max_restarts: 20,
+      env: { NODE_ENV: "production" },
+    },
+    {
+      name: "gmp-web",
+      cwd: "${APP_DIR}/apps/web",
+      script: "${APP_DIR}/node_modules/next/dist/bin/next",
+      args: "start -p 3000 -H 0.0.0.0",
+      instances: 1,
+      autorestart: true,
+      env: { NODE_ENV: "production" },
+    },
+  ],
+};
+EOF
+  pm2 delete ecosystem.production.cjs >/dev/null 2>&1 || true
+  pm2 start "$APP_DIR/ecosystem.production.cjs"
+  pm2 save
+  pm2 startup systemd -u root --hp /root | tail -n 1 | bash || true
+}
+
+print_summary() {
+  cat <<EOF
+
+${GREEN}========================================${NC}
+ God Member Panel is ready
+${GREEN}========================================${NC}
+ App dir:     ${APP_DIR}
+ Web URL:     ${PUBLIC_WEB_URL}
+ API URL:     ${PUBLIC_API_URL}
+ Domain:      ${DOMAIN}
+ Proxy:       socks5://${PROXY_HOST}:${PROXY_PORT}
+
+ Useful:
+   pm2 status
+   pm2 logs
+   pm2 restart all
+   cd ${APP_DIR} && git pull && bash install-ubuntu.sh   # re-run after update
+
+ Next:
+   1) Point DNS A record of ${DOMAIN} to this server
+   2) (Optional TLS)  apt install -y certbot python3-certbot-nginx && certbot --nginx -d ${DOMAIN}
+   3) In BotFather set Mini App URL to ${PUBLIC_WEB_URL}
+   4) Ensure SOCKS5 proxy is listening on ${PROXY_HOST}:${PROXY_PORT}
+${GREEN}========================================${NC}
+EOF
+}
+
+main() {
+  need_root
+  echo
+  echo "=== God Member Panel — Ubuntu installer ==="
+  echo
+
+  if [[ -z "${REPO_URL}" ]]; then
+    prompt REPO_URL "GitHub repo URL (https://github.com/USER/REPO.git)"
+  fi
+
+  prompt DOMAIN "Public domain for Mini App (e.g. panel.example.com)"
+  prompt PUBLIC_SCHEME "http or https" "https"
+  PUBLIC_WEB_URL="${PUBLIC_SCHEME}://${DOMAIN}"
+  PUBLIC_API_URL="${PUBLIC_SCHEME}://${DOMAIN}"
+
+  prompt_secret BOT_TOKEN "Telegram BOT_TOKEN"
+  prompt BOT_USERNAME "Bot username without @"
+  prompt ADMIN_TELEGRAM_IDS "Admin Telegram user IDs (comma-separated)"
+  prompt TG_API_ID "Telegram api_id (my.telegram.org)"
+  prompt_secret TG_API_HASH "Telegram api_hash"
+  prompt PROXY_HOST "SOCKS5 proxy host" "127.0.0.1"
+  prompt PROXY_PORT "SOCKS5 proxy port" "10808"
+  prompt PROXY_USERNAME "SOCKS5 username (empty ok)" ""
+  prompt PROXY_PASSWORD "SOCKS5 password (empty ok)" ""
+  prompt WORKER_CONCURRENCY "Worker concurrency" "5"
+
+  DB_USER="gmp"
+  DB_NAME="god_member_panel"
+  DB_PASS="$(rand_hex)"
+  JWT_SECRET="$(rand_hex)"
+  DATABASE_URL="postgresql://${DB_USER}:${DB_PASS}@127.0.0.1:5432/${DB_NAME}?schema=public"
+
+  install_packages
+  setup_postgres "$DB_USER" "$DB_PASS" "$DB_NAME"
+  clone_or_update "$REPO_URL"
+  write_env
+  build_app
+  setup_nginx "$DOMAIN"
+  setup_pm2
+  print_summary
+}
+
+main "$@"

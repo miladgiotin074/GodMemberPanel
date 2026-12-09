@@ -1,0 +1,17 @@
+# Example systemd unit for API (create similar units for worker/web or use PM2)
+[Unit]
+Description=God Member Panel API
+After=network.target postgresql.service redis.service
+
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/opt/god-member-panel/apps/api
+EnvironmentFile=/opt/god-member-panel/.env
+ExecStart=/usr/bin/node dist/index.js
+Restart=on-failure
+RestartSec=5
+StartLimitBurst=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+{
+  "name": "god-member-panel",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:api": "npm run dev -w @gmp/api",
+    "dev:worker": "npm run dev -w @gmp/worker",
+    "dev:web": "npm run dev -w @gmp/web",
+    "build:shared": "node node_modules/typescript/bin/tsc -p packages/shared/tsconfig.json",
+    "build:db": "node node_modules/prisma/build/index.js generate --schema packages/db/prisma/schema.prisma && node node_modules/typescript/bin/tsc -p packages/db/tsconfig.json",
+    "build:api": "node node_modules/typescript/bin/tsc -p apps/api/tsconfig.json",
+    "build:worker": "node node_modules/typescript/bin/tsc -p apps/worker/tsconfig.json",
+    "build:web": "npm run build -w @gmp/web",
+    "build": "npm run build:shared && npm run build:db && npm run build:api && npm run build:worker && npm run build:web",
+    "db:generate": "node node_modules/prisma/build/index.js generate --schema packages/db/prisma/schema.prisma",
+    "db:push": "node scripts/with-env.js node node_modules/prisma/build/index.js db push --schema packages/db/prisma/schema.prisma",
+    "start:api": "npm run start -w @gmp/api",
+    "start:worker": "npm run start -w @gmp/worker",
+    "start:web": "npm run start -w @gmp/web"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,210 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AdminRole {
+  SUPER_ADMIN
+  ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  COOLING
+  FLOOD_WAIT
+  BANNED
+  DEAD_SESSION
+  DISABLED
+}
+
+enum OrderStatus {
+  PENDING
+  QUEUED
+  RUNNING
+  PAUSED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum TargetKind {
+  USERNAME
+  PHONE
+}
+
+enum InviteResultStatus {
+  PENDING
+  CLAIMED
+  SUCCESS
+  ALREADY_MEMBER
+  PRIVACY
+  INVALID
+  FLOOD
+  SKIPPED
+  FAILED
+}
+
+model Admin {
+  id          String    @id @default(cuid())
+  telegramId  String    @unique
+  username    String?
+  displayName String?
+  role        AdminRole @default(ADMIN)
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+}
+
+model Settings {
+  id                         Int     @id @default(1)
+  // Proxy
+  proxyHost                  String  @default("127.0.0.1")
+  proxyPort                  Int     @default(10808)
+  proxyUsername              String?
+  proxyPassword              String?
+  // Telegram API
+  apiId                      Int     @default(0)
+  apiHash                    String  @default("")
+  // Rate limits / anti-flood
+  inviteDelayMinMs           Int     @default(2500)
+  inviteDelayMaxMs           Int     @default(6000)
+  joinDelayMs                Int     @default(3000)
+  leaveDelayMs               Int     @default(2000)
+  accountSwitchDelayMs       Int     @default(1500)
+  maxInvitesPerAccountPerHour Int    @default(40)
+  maxInvitesPerAccountPerDay Int     @default(200)
+  maxConcurrentAccountsGlobal Int    @default(20)
+  maxAccountsPerOrder        Int     @default(50)
+  floodSleepThresholdSec     Int     @default(60)
+  floodCooldownMultiplier    Float   @default(1.5)
+  peerFloodDisableHours      Int     @default(24)
+  maxJoinRetries             Int     @default(2)
+  updatedAt                  DateTime @updatedAt
+}
+
+model Account {
+  id              String        @id @default(cuid())
+  phone           String?
+  label           String?
+  sessionString   String
+  telegramUserId  String?
+  username        String?
+  status          AccountStatus @default(ACTIVE)
+  statusReason    String?
+  floodWaitUntil  DateTime?
+  coolingUntil    DateTime?
+  invitesToday    Int           @default(0)
+  invitesHour     Int           @default(0)
+  invitesResetDay DateTime?
+  invitesResetHour DateTime?
+  lastUsedAt      DateTime?
+  lastHealthAt    DateTime?
+  successCount    Int           @default(0)
+  failCount       Int           @default(0)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  orderAccounts OrderAccount[]
+  invites       InviteResult[]
+
+  @@index([status])
+  @@index([floodWaitUntil])
+  @@index([coolingUntil])
+}
+
+model Order {
+  id            String      @id @default(cuid())
+  title         String?
+  groupLink     String
+  groupId       String?
+  groupTitle    String?
+  status        OrderStatus @default(PENDING)
+  totalTargets  Int         @default(0)
+  successCount  Int         @default(0)
+  failedCount   Int         @default(0)
+  skippedCount  Int         @default(0)
+  maxAccounts   Int?
+  retryCount    Int         @default(0)
+  errorMessage  String?
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdById   String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  targets  OrderTarget[]
+  accounts OrderAccount[]
+  invites  InviteResult[]
+  logs     OrderLog[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model OrderTarget {
+  id        String               @id @default(cuid())
+  orderId   String
+  value     String
+  kind      TargetKind
+  status    InviteResultStatus   @default(PENDING)
+  createdAt DateTime             @default(now())
+
+  order   Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  invites InviteResult[]
+
+  @@unique([orderId, value])
+  @@index([orderId, status])
+}
+
+model OrderAccount {
+  id           String    @id @default(cuid())
+  orderId      String
+  accountId    String
+  assignedAt   DateTime  @default(now())
+  joinedAt     DateTime?
+  leftAt       DateTime?
+  skipped      Boolean   @default(false)
+  skipReason   String?
+  inviteCount  Int       @default(0)
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([orderId, accountId])
+  @@index([accountId])
+}
+
+model InviteResult {
+  id          String             @id @default(cuid())
+  orderId     String
+  targetId    String
+  accountId   String?
+  status      InviteResultStatus
+  errorCode   String?
+  errorMessage String?
+  createdAt   DateTime           @default(now())
+
+  order   Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  target  OrderTarget @relation(fields: [targetId], references: [id], onDelete: Cascade)
+  account Account?    @relation(fields: [accountId], references: [id], onDelete: SetNull)
+
+  @@index([orderId, status])
+  @@index([accountId])
+}
+
+model OrderLog {
+  id        String   @id @default(cuid())
+  orderId   String
+  level     String   @default("info")
+  message   String
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+}
