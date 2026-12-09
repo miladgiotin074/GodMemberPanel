@@ -41,7 +41,9 @@ EOF
 (cd apps/web && node ../../node_modules/next/dist/bin/next build)
 
 echo "[4] recreate PM2 apps"
-cat > "$APP_DIR/ecosystem.production.cjs" <<EOF
+# Filename MUST contain "ecosystem.config" or PM2 runs the file as a script
+# instead of launching the apps inside it.
+cat > "$APP_DIR/ecosystem.config.cjs" <<EOF
 module.exports = {
   apps: [
     {
@@ -77,23 +79,23 @@ module.exports = {
 EOF
 
 pm2 delete all >/dev/null 2>&1 || true
-pm2 start "$APP_DIR/ecosystem.production.cjs"
+pm2 start "$APP_DIR/ecosystem.config.cjs"
 pm2 save
 
 echo "[5] local health"
-sleep 2
+sleep 3
 echo -n "API :4000/health -> "; curl -sS -m 5 http://127.0.0.1:4000/health || echo FAIL
 echo
 echo -n "WEB :3000       -> "; curl -sS -m 5 -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/ || echo FAIL
 echo
-echo -n "nginx           -> "; curl -sS -m 5 -o /dev/null -w "%{http_code}" http://127.0.0.1/ || echo FAIL
-echo
+if [[ -n "${PUBLIC_WEB_URL:-}" ]]; then
+  echo -n "PUBLIC           -> "; curl -skS -m 8 -o /dev/null -w "%{http_code}" "${PUBLIC_WEB_URL}/" || echo FAIL
+  echo
+fi
 
 echo "[6] pm2 status"
 pm2 status
-
 echo
-echo "If bot still silent: check Telegram outbound + BOT_TOKEN"
-echo "  pm2 logs gmp-api --lines 80"
-echo "Mini App needs HTTPS for Telegram WebApp (certbot)."
+echo "---- gmp-api logs ----"
+pm2 logs gmp-api --lines 40 --nostream || true
 echo "Done."

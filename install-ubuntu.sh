@@ -211,7 +211,7 @@ EOF
 setup_pm2() {
   log "Starting services with PM2..."
   cd "$APP_DIR"
-  cat > "$APP_DIR/ecosystem.production.cjs" <<EOF
+  cat > "$APP_DIR/ecosystem.config.cjs" <<EOF
 module.exports = {
   apps: [
     {
@@ -244,8 +244,8 @@ module.exports = {
   ],
 };
 EOF
-  pm2 delete ecosystem.production.cjs >/dev/null 2>&1 || true
-  pm2 start "$APP_DIR/ecosystem.production.cjs"
+  pm2 delete all >/dev/null 2>&1 || true
+  pm2 start "$APP_DIR/ecosystem.config.cjs"
   pm2 save
   pm2 startup systemd -u root --hp /root | tail -n 1 | bash || true
 }
