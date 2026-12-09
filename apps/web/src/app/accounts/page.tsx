@@ -37,6 +37,7 @@ type Account = {
   coolingUntil: string | null;
   invitesToday: number;
   invitesHour: number;
+  usage?: { invites1h: number; invites24h: number; adds24h: number; joins24h: number };
   lastUsedAt: string | null;
   lastHealthAt: string | null;
   successCount: number;
@@ -44,7 +45,19 @@ type Account = {
   createdAt: string;
 };
 
-type AccountsResponse = { accounts: Account[]; stats: Record<string, number> };
+type Limits = { invitesPerHour: number; invitesPer24h: number; addsPer24h: number; joinsPer24h: number };
+type AccountsResponse = { accounts: Account[]; stats: Record<string, number>; limits?: Limits };
+
+/** "12/40" with a warning tone once the account is at its limit */
+function UsageChip({ label, used, cap }: { label: string; used: number; cap?: number }) {
+  const full = cap != null && used >= cap;
+  return (
+    <span className={full ? "font-medium text-[var(--warn)]" : undefined}>
+      {label} {faNum(used)}
+      {cap != null ? `/${faNum(cap)}` : ""}
+    </span>
+  );
+}
 
 const STATUS_ORDER = ["ACTIVE", "FLOOD_WAIT", "COOLING", "DISABLED", "DEAD_SESSION", "BANNED"];
 
@@ -108,6 +121,7 @@ export default function AccountsPage() {
   });
   const accounts = data?.accounts || [];
   const stats = data?.stats || {};
+  const limits = data?.limits;
   const total = Object.values(stats).reduce((a, b) => a + b, 0);
   const deadCount = (stats.DEAD_SESSION || 0) + (stats.BANNED || 0);
 
@@ -361,8 +375,14 @@ export default function AccountsPage() {
                               {meta(account)}
                             </div>
                           )}
-                          <div className="mt-1 text-[11px] text-[var(--muted)]">
-                            امروز {faNum(account.invitesToday)} · این ساعت {faNum(account.invitesHour)} · کل موفق {faNum(account.successCount)}
+                          <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-[var(--muted)]">
+                            <UsageChip label="ادد ۲۴س" used={account.usage?.adds24h ?? 0} cap={limits?.addsPer24h} />
+                            <span>·</span>
+                            <UsageChip label="دعوت ۲۴س" used={account.usage?.invites24h ?? account.invitesToday} cap={limits?.invitesPer24h} />
+                            <span>·</span>
+                            <UsageChip label="ساعت" used={account.usage?.invites1h ?? account.invitesHour} cap={limits?.invitesPerHour} />
+                            <span>·</span>
+                            <UsageChip label="عضویت" used={account.usage?.joins24h ?? 0} cap={limits?.joinsPer24h} />
                           </div>
                           {rest && <div className="mt-1 text-[11px] text-[var(--warn)]">استراحت تا {relativeTime(rest)}</div>}
                           {!rest && account.statusReason && account.status !== "ACTIVE" && (

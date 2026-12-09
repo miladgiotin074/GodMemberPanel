@@ -23,7 +23,15 @@ import { faNum } from "@/lib/format";
 
 type Settings = Record<string, string | number | boolean | null>;
 
-type FieldDef = { key: string; label: string; type?: "number" | "text" | "password"; hint?: string; min?: number; step?: string };
+type FieldDef = {
+  key: string;
+  label: string;
+  type?: "number" | "text" | "password" | "toggle";
+  hint?: string;
+  min?: number;
+  max?: number;
+  step?: string;
+};
 
 const groups: Array<{ title: string; hint?: string; fields: FieldDef[] }> = [
   {
@@ -56,12 +64,52 @@ const groups: Array<{ title: string; hint?: string; fields: FieldDef[] }> = [
     ],
   },
   {
-    title: "سقف‌ها",
+    title: "سقف هر اکانت",
+    hint: "همه سقف‌ها پنجره‌ی چرخان هستند: «۲۴ ساعت» یعنی ۲۴ ساعت گذشته از همین لحظه، نه از نیمه‌شب. اکانتی که به سقف برسد خودکار استراحت می‌کند و بعد از آزاد شدن سهمیه دوباره استفاده می‌شود.",
     fields: [
-      { key: "maxInvitesPerAccountPerHour", label: "سقف دعوت هر اکانت در ساعت", type: "number", min: 1 },
-      { key: "maxInvitesPerAccountPerDay", label: "سقف دعوت هر اکانت در روز", type: "number", min: 1 },
-      { key: "maxConcurrentAccountsGlobal", label: "حداکثر اکانت متصل همزمان (کل سیستم)", type: "number", min: 1 },
-      { key: "maxAccountsPerOrder", label: "حداکثر اکانت برای هر سفارش", type: "number", min: 1 },
+      {
+        key: "maxAddsPerAccount24h",
+        label: "سقف ادد موفق به گروه در ۲۴ ساعت",
+        type: "number",
+        min: 1,
+        hint: "فقط کاربرانی که واقعاً به گروه اضافه شدند حساب می‌شوند.",
+      },
+      {
+        key: "maxInvitesPerAccountPerDay",
+        label: "سقف درخواست دعوت در ۲۴ ساعت",
+        type: "number",
+        min: 1,
+        hint: "هر درخواست افزودن که به تلگرام رسید (موفق، حریم خصوصی، خطا).",
+      },
+      { key: "maxInvitesPerAccountPerHour", label: "سقف درخواست دعوت در ۱ ساعت", type: "number", min: 1 },
+      {
+        key: "maxJoinsPerAccount24h",
+        label: "سقف عضویت در گروه در ۲۴ ساعت",
+        type: "number",
+        min: 1,
+        hint: "عضویت زیاد در گروه‌ها ریسک محدودیت دارد؛ اکانتی که از قبل عضو گروه است شامل نمی‌شود.",
+      },
+    ],
+  },
+  {
+    title: "اجرای سفارش",
+    fields: [
+      {
+        key: "parallelAccountsPerOrder",
+        label: "حداکثر اکانت هم‌زمان روی یک سفارش",
+        type: "number",
+        min: 1,
+        max: 100,
+        hint: "فقط به اندازه نیاز استفاده می‌شود: برای چند هدف یک اکانت کافی است؛ اکانت تا هدفی نگیرد وارد گروه نمی‌شود.",
+      },
+      { key: "maxAccountsPerOrder", label: "حداکثر کل اکانت‌های یک سفارش", type: "number", min: 1 },
+      { key: "maxConcurrentAccountsGlobal", label: "حداکثر اکانت متصل هم‌زمان (کل سیستم)", type: "number", min: 1 },
+      {
+        key: "leaveAfterOrder",
+        label: "ترک گروه بعد از پایان کار",
+        type: "toggle",
+        hint: "اکانت تا وقتی سفارش به آن نیاز دارد در گروه می‌ماند و بعد خارج می‌شود. گروهی که اکانت از قبل عضوش بوده هیچ‌وقت ترک نمی‌شود.",
+      },
     ],
   },
   {
@@ -94,6 +142,7 @@ function validate(s: Settings) {
     }
     if (!Number.isFinite(Number(v))) errors[f.key] = "عدد معتبر وارد کنید";
     else if (f.min != null && Number(v) < f.min) errors[f.key] = `حداقل ${faNum(f.min)}`;
+    else if (f.max != null && Number(v) > f.max) errors[f.key] = `حداکثر ${faNum(f.max)}`;
   }
   if (Number(s.inviteDelayMinMs) > Number(s.inviteDelayMaxMs)) errors.inviteDelayMaxMs = "باید از حداقل بیشتر یا برابر باشد";
   if (Number(s.maxInvitesPerAccountPerHour) > Number(s.maxInvitesPerAccountPerDay))
@@ -219,6 +268,32 @@ export default function SettingsPage() {
             <Card className="space-y-4 p-4">
               {group.hint && <p className="text-[12px] leading-5 text-[var(--muted)]">{group.hint}</p>}
               {group.fields.map((field) => {
+                if (field.type === "toggle") {
+                  const on = Boolean(settings[field.key]);
+                  return (
+                    <div key={field.key} className="flex items-start gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-medium">{field.label}</div>
+                        {field.hint && <p className="mt-1 text-[12px] leading-5 text-[var(--muted)]">{field.hint}</p>}
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={on}
+                        aria-label={field.label}
+                        disabled={readonly}
+                        onClick={() => setSettings((current) => ({ ...current, [field.key]: !on }))}
+                        className={`press relative mt-0.5 h-7 w-12 shrink-0 rounded-full transition-colors disabled:opacity-50 ${
+                          on ? "bg-[var(--accent)]" : "bg-[var(--surface-2)]"
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-all ${on ? "right-1" : "right-6"}`}
+                        />
+                      </button>
+                    </div>
+                  );
+                }
                 const secret = SECRET_KEYS.includes(field.key);
                 const has = field.key === "proxyPassword" ? data.settings.hasProxyPassword : field.key === "apiHash" ? data.settings.hasApiHash : false;
                 return (

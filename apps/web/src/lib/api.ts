@@ -121,7 +121,7 @@ export async function api<T = unknown>(path: string, options: ApiOptions = {}, r
 
 const knownErrors: Record<string, string> = {
   "No valid usernames or phone numbers found": "یوزرنیم یا شماره معتبری پیدا نشد",
-  "No available accounts in pool": "الان اکانت آزادی در استخر نیست (همه در استراحت، سقف یا خاموش هستند)",
+  "No available accounts in pool": "هیچ اکانت سالمی در استخر نیست (همه خاموش، بن یا سشن مرده هستند)",
   "Invalid group link": "لینک گروه معتبر نیست",
   "Not found": "پیدا نشد",
   Unauthorized: "نشست شما منقضی شده؛ پنل را دوباره از ربات باز کنید",

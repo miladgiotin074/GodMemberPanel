@@ -45,6 +45,10 @@ export interface RateLimitSettings {
   accountSwitchDelayMs: number;
   maxInvitesPerAccountPerHour: number;
   maxInvitesPerAccountPerDay: number;
+  maxAddsPerAccount24h: number;
+  maxJoinsPerAccount24h: number;
+  parallelAccountsPerOrder: number;
+  leaveAfterOrder: boolean;
   maxConcurrentAccountsGlobal: number;
   maxAccountsPerOrder: number;
   floodSleepThresholdSec: number;

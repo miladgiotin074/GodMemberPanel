@@ -107,7 +107,11 @@ export default function NewOrderPage() {
       }
       invalidate("/api/orders");
       invalidate("/api/dashboard");
-      toast(`سفارش ساخته شد — ${faNum(res.order.accountsAssigned)} اکانت شروع به کار می‌کنند`);
+      toast(
+        res.order.accountsAssigned
+          ? `سفارش ساخته شد — ${faNum(res.order.accountsAssigned)} اکانت شروع به کار می‌کند`
+          : "سفارش ساخته شد — همه اکانت‌ها در استراحت هستند؛ با آزاد شدن سهمیه شروع می‌شود",
+      );
       router.replace(`/orders/${res.order.id}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "خطا در ایجاد سفارش");

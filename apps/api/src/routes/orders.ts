@@ -7,8 +7,8 @@ import {
   TERMINAL_ORDER_STATUSES,
   type OrderStatus,
 } from "@gmp/shared";
-import { enqueueOrder, removePendingOrderJobs } from "../lib/queue";
-import { pickAccountsForOrder } from "../lib/accounts";
+import { enqueueOrder, joinedAccountsOf, removePendingOrderJobs, scheduleGroupLeave } from "../lib/queue";
+import { accountsWantedFor, hasUsableAccounts, pickAccountsForOrder } from "../lib/accounts";
 import { getSettings } from "../lib/settings";
 import { onOrderProgress } from "../lib/progress-bus";
 import { userFromToken } from "../plugins/auth";
@@ -202,8 +202,10 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
       settings.maxAccountsPerOrder,
     );
 
-    const accounts = await pickAccountsForOrder(maxAccounts);
-    if (!accounts.length) {
+    // Only as many accounts as the workload needs; none of them joins the
+    // group before it has a target of its own, and more are added on demand.
+    const accounts = await pickAccountsForOrder(accountsWantedFor(targets.length, settings, maxAccounts));
+    if (!accounts.length && !(await hasUsableAccounts())) {
       return reply.code(409).send({ error: "No available accounts in pool" });
     }
 
@@ -234,7 +236,9 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
           data: {
             orderId: created.id,
             level: "info",
-            message: `سفارش با ${targets.length} هدف و ${accounts.length} اکانت ساخته شد`,
+            message: accounts.length
+              ? `سفارش با ${targets.length} هدف ساخته شد — ${accounts.length} اکانت برای شروع`
+              : `سفارش با ${targets.length} هدف ساخته شد — همه اکانت‌ها در استراحت هستند؛ با آزاد شدن سهمیه شروع می‌شود`,
           },
         });
         return created;
@@ -317,9 +321,13 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
           failedCount: (by.FAILED || 0) + (by.INVALID || 0) + (by.PRIVACY || 0) + (by.FLOOD || 0),
         },
       });
-      // Give temporarily skipped accounts another chance
+      // Give accounts another chance unless they can never work on this group
       await tx.orderAccount.updateMany({
-        where: { orderId: id, skipped: true, skipReason: { in: ["HOUR_LIMIT", "DAY_LIMIT", "FLOOD_WAIT", "COOLING"] } },
+        where: {
+          orderId: id,
+          skipped: true,
+          NOT: [{ skipReason: { startsWith: "NO_INVITE_RIGHTS" } }, { skipReason: { startsWith: "JOIN_FAILED" } }],
+        },
         data: { skipped: false, skipReason: null },
       });
       await tx.orderLog.create({
@@ -332,7 +340,11 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
 
     const existing = await prisma.orderAccount.findMany({ where: { orderId: id }, select: { accountId: true, skipped: true } });
     const usable = existing.filter((e) => !e.skipped).length;
-    const want = Math.max(0, Math.min(settings.maxAccountsPerOrder, order.maxAccounts || settings.maxAccountsPerOrder) - usable);
+    const budget = Math.min(settings.maxAccountsPerOrder, order.maxAccounts || settings.maxAccountsPerOrder);
+    const want = Math.max(
+      0,
+      Math.min(accountsWantedFor(result.pending, settings, budget) - usable, budget - existing.length),
+    );
     const fresh = await pickAccountsForOrder(want, existing.map((e) => e.accountId));
     if (fresh.length) {
       await prisma.orderAccount.createMany({
@@ -353,17 +365,24 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
     });
     if (!res.count) return conflict(reply, id, "cancel");
     await removePendingOrderJobs(id);
+    // Accounts resting inside the group leave it (a running worker leaves on its own)
+    const order = await prisma.order.findUnique({ where: { id }, select: { groupLink: true } });
+    if (order) await scheduleGroupLeave(id, order.groupLink, await joinedAccountsOf(id)).catch(() => undefined);
     await prisma.orderLog.create({ data: { orderId: id, level: "warn", message: "سفارش توسط ادمین لغو شد" } });
     return { ok: true };
   });
 
   app.delete("/:id", async (req, reply) => {
     const { id } = req.params as { id: string };
+    // Remember who is still inside the group before the rows disappear
+    const before = await prisma.order.findUnique({ where: { id }, select: { groupLink: true } });
+    const stillJoined = before ? await joinedAccountsOf(id) : [];
     const res = await prisma.order.deleteMany({
       where: { id, status: { in: TERMINAL_ORDER_STATUSES } },
     });
     if (!res.count) return conflict(reply, id, "delete");
     await removePendingOrderJobs(id);
+    if (before) await scheduleGroupLeave(id, before.groupLink, stillJoined).catch(() => undefined);
     return { ok: true };
   });
 

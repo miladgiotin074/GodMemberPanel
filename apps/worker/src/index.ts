@@ -1,17 +1,20 @@
 import { Worker } from "bullmq";
 import {
+  ACCOUNT_JOB_NAMES,
   QUEUE_NAMES,
   RUNNABLE_ORDER_STATUSES,
   type OrderJobPayload,
   type AccountHealthJobPayload,
+  type LeaveGroupJobPayload,
 } from "@gmp/shared";
-import { prisma } from "@gmp/db";
+import { prisma, pruneActivity } from "@gmp/db";
 import { config } from "./config";
 import { createRedis, redis } from "./lib/redis";
 import { processOrder } from "./engine/invite";
 import { processAccountHealth } from "./jobs/health";
+import { processLeaveGroup } from "./jobs/leave";
 import { logOrder, publishProgress } from "./lib/progress";
-import { ordersQueue, requeueOrder } from "./lib/queue";
+import { accountQueue, ordersQueue, requeueOrder, scheduleGroupLeave } from "./lib/queue";
 
 /**
  * Orders left RUNNING/QUEUED without any job (worker crashed, job removed,
@@ -56,6 +59,7 @@ async function main() {
           .updateMany({ where: { orderId, status: "CLAIMED" }, data: { status: "PENDING" } })
           .catch(() => undefined);
         await logOrder(orderId, `خطای داخلی ورکر: ${message}`, "error").catch(() => undefined);
+        await scheduleGroupLeave(orderId).catch(() => undefined);
         await publishProgress(orderId).catch(() => undefined);
         throw err;
       }
@@ -69,10 +73,14 @@ async function main() {
     },
   );
 
-  const healthWorker = new Worker<AccountHealthJobPayload>(
+  const healthWorker = new Worker<AccountHealthJobPayload | LeaveGroupJobPayload>(
     QUEUE_NAMES.ACCOUNT_HEALTH,
     async (job) => {
-      await processAccountHealth(job.data.accountId);
+      if (job.name === ACCOUNT_JOB_NAMES.LEAVE) {
+        await processLeaveGroup(job.data as LeaveGroupJobPayload);
+      } else {
+        await processAccountHealth(job.data.accountId);
+      }
     },
     {
       connection: createRedis(),
@@ -90,8 +98,17 @@ async function main() {
 
   await recoverOrphanedOrders().catch((err) => console.error("[worker] recovery failed", err));
 
+  // Activity older than a week is never needed for the rolling limits
+  const prune = () =>
+    pruneActivity(prisma)
+      .then((n) => n && console.log(`[worker] pruned ${n} old activity rows`))
+      .catch((err) => console.error("[worker] prune failed", err));
+  void prune();
+  const pruneTimer = setInterval(prune, 6 * 3600_000);
+  pruneTimer.unref();
+
   console.log(
-    `[worker] started (orders in parallel=${config.concurrency}, accounts per order=${config.accountsPerOrder})`,
+    `[worker] started (orders in parallel=${config.concurrency}; accounts per order come from the panel settings)`,
   );
 
   let shuttingDown = false;
@@ -105,6 +122,7 @@ async function main() {
       // Jobs interrupted here are picked up again by recoverOrphanedOrders on next boot
       await Promise.allSettled([orderWorker.close(), healthWorker.close()]);
       await ordersQueue.close().catch(() => undefined);
+      await accountQueue.close().catch(() => undefined);
       await redis.quit().catch(() => undefined);
       await prisma.$disconnect();
     } finally {

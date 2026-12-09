@@ -1,5 +1,5 @@
 import bigInt from "big-integer";
-import { prisma } from "@gmp/db";
+import { getUsage, perAccountCapacity, prisma, quotaBlock } from "@gmp/db";
 import {
   accountFailureStatus,
   isFatalLinkError,
@@ -23,13 +23,16 @@ import {
 } from "../lib/teleproto";
 import { getSettings } from "../lib/settings";
 import { logOrder, publishProgress } from "../lib/progress";
-import { parseGroupLink, randomBetween, sleep } from "../lib/utils";
+import { randomBetween, sleep } from "../lib/utils";
 import {
   applyFloodWait,
   applyPeerFlood,
   applyRest,
-  bumpInviteCounters,
   canAccountInvite,
+  QUOTA_FA,
+  recordContactImport,
+  recordInviteSent,
+  recordJoin,
   TEMPORARY_REASONS,
 } from "../lib/rate-limit";
 import {
@@ -44,21 +47,23 @@ import {
   tryAcquireGlobalSlot,
 } from "../lib/locks";
 import { redis } from "../lib/redis";
-import { hasScheduledJob, requeueOrder } from "../lib/queue";
-import { attachMoreAccounts, nextAccountAvailableAt } from "../lib/pool";
-import { config } from "../config";
+import { hasScheduledJob, requeueOrder, scheduleGroupLeave } from "../lib/queue";
+import { attachMoreAccounts, hasUsableAccounts, nextAccountAvailableAt } from "../lib/pool";
+import { codeError, joinWithRetries, leaveGroup, RPC_TIMEOUT_MS, type GroupEntity, type JoinedGroup } from "./group";
 
 type InviteStatus = "SUCCESS" | "ALREADY_MEMBER" | "PRIVACY" | "INVALID" | "FLOOD" | "SKIPPED" | "FAILED";
+type Settings = Awaited<ReturnType<typeof getSettings>>;
 
 /** Consecutive unexplained failures before an account is taken off the order run */
 const MAX_CONSECUTIVE_UNKNOWN = 4;
-/** Consecutive retry rounds without any progress before the order gives up */
-const MAX_IDLE_RETRIES = 24;
+/** Rounds in a row where accounts were available but nothing moved, before giving up */
+const MAX_IDLE_RETRIES = 12;
+/** Rounds in a row without any Telegram connection (proxy down) before giving up */
+const MAX_NETWORK_RETRIES = 24;
 const CONNECT_TIMEOUT_MS = 45_000;
-/** Per-RPC deadline (teleproto adds the allowed flood sleep on top) */
-const RPC_TIMEOUT_MS = 30_000;
 /** Contact import limit hit → rest the account this long */
 const CONTACT_LIMIT_REST_SEC = 6 * 3600;
+const USABLE_STATUSES = ["ACTIVE", "COOLING", "FLOOD_WAIT"];
 
 /** Problems no other account can work around — the whole order stops. */
 class OrderStop extends Error {
@@ -70,15 +75,14 @@ class OrderStop extends Error {
   }
 }
 
-/** Errors we raise ourselves, carrying an RPC-style code for tgError(). */
-function codeError(code: string, message: string) {
-  return Object.assign(new Error(message), { errorMessage: code });
-}
-
 const CONFIG_ERRORS = new Set(["API_CREDENTIALS", "PROXY_NOT_CONFIGURED", "API_ID_INVALID", "API_ID_PUBLISHED_FLOOD"]);
 
 function faReason(info: TgErrorInfo) {
   return TG_ERROR_FA[info.code] ? `${TG_ERROR_FA[info.code]} (${info.code})` : info.code;
+}
+
+function faTime(d: Date) {
+  return d.toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" });
 }
 
 function label(account: { phone: string | null; username: string | null; id: string }) {
@@ -95,9 +99,11 @@ async function shouldStop(orderId: string) {
   return !status || !RUNNABLE_ORDER_STATUSES.includes(status);
 }
 
+type ClaimedTarget = { id: string; value: string; kind: "USERNAME" | "PHONE" };
+
 /** Atomically claim the next PENDING target (safe for parallel account workers) */
-async function claimNextTarget(orderId: string) {
-  const rows = await prisma.$queryRaw<Array<{ id: string; value: string; kind: "USERNAME" | "PHONE" }>>`
+async function claimNextTarget(orderId: string): Promise<ClaimedTarget | null> {
+  const rows = await prisma.$queryRaw<ClaimedTarget[]>`
     UPDATE "OrderTarget" SET "status" = 'CLAIMED'
     WHERE "id" = (
       SELECT "id" FROM "OrderTarget"
@@ -115,103 +121,6 @@ async function releaseClaim(targetId: string) {
     where: { id: targetId, status: "CLAIMED" },
     data: { status: "PENDING" },
   });
-}
-
-// ─── Group ───────────────────────────────────────────────────────────────────
-
-type GroupEntity = Api.Channel | Api.Chat;
-
-interface JoinedGroup {
-  entity: GroupEntity;
-  /** false when the account was already a member — then we must not leave afterwards */
-  joinedNow: boolean;
-}
-
-/** Pick the usable group out of a chats list (a migrated basic group points to its supergroup). */
-function pickGroup(chats: Api.TypeChat[] | undefined): GroupEntity | null {
-  const list = chats ?? [];
-  const channel = list.find((c): c is Api.Channel => c instanceof Api.Channel);
-  if (channel) return channel;
-  const chat = list.find((c): c is Api.Chat => c instanceof Api.Chat && !c.deactivated);
-  if (chat) return chat;
-  if (list.some((c) => c instanceof Api.ChannelForbidden || c instanceof Api.ChatForbidden)) {
-    throw codeError("CHANNEL_PRIVATE", "The account is banned from this group");
-  }
-  return null;
-}
-
-async function joinByHash(client: TelegramClient, hash: string): Promise<JoinedGroup> {
-  try {
-    const updates = await mtCall(client, new Api.messages.ImportChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
-    const entity = pickGroup((updates as { chats?: Api.TypeChat[] }).chats);
-    if (entity) return { entity, joinedNow: true };
-  } catch (err) {
-    if (tgError(err).code !== "USER_ALREADY_PARTICIPANT") throw err;
-  }
-  // Already a member (or the join response had no chat): ask what the link points to
-  const check = await mtCall(client, new Api.messages.CheckChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
-  if (check instanceof Api.ChatInviteAlready || check instanceof Api.ChatInvitePeek) {
-    const entity = pickGroup([check.chat]);
-    if (entity) return { entity, joinedNow: false };
-  }
-  throw codeError("JOIN_UNRESOLVED", "Joined but could not resolve the group");
-}
-
-async function joinByUsername(client: TelegramClient, username: string): Promise<JoinedGroup> {
-  const resolved = await mtCall(client, new Api.contacts.ResolveUsername({ username }), { timeout: RPC_TIMEOUT_MS });
-  if (resolved.peer instanceof Api.PeerUser) {
-    throw codeError("LINK_INVALID", "The link points to a user, not a group");
-  }
-  const entity = pickGroup(resolved.chats);
-  if (!entity) throw codeError("LINK_INVALID", "Group not found");
-  if (entity instanceof Api.Chat) return { entity, joinedNow: false };
-  // ResolveUsername tells us whether this account is already inside
-  if (!entity.left) return { entity, joinedNow: false };
-  try {
-    const updates = await mtCall(client, new Api.channels.JoinChannel({ channel: entity }), { timeout: RPC_TIMEOUT_MS });
-    return { entity: pickGroup((updates as { chats?: Api.TypeChat[] }).chats) ?? entity, joinedNow: true };
-  } catch (err) {
-    if (tgError(err).code === "USER_ALREADY_PARTICIPANT") return { entity, joinedNow: false };
-    throw err;
-  }
-}
-
-async function joinGroup(client: TelegramClient, link: string): Promise<JoinedGroup> {
-  const parsed = parseGroupLink(link);
-  if (parsed.hash) return joinByHash(client, parsed.hash);
-  if (parsed.username) return joinByUsername(client, parsed.username);
-  throw codeError("LINK_INVALID", "Invalid group link");
-}
-
-async function joinWithRetries(client: TelegramClient, link: string, retries: number) {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return await joinGroup(client, link);
-    } catch (err) {
-      lastErr = err;
-      // Only connection hiccups are worth retrying right away
-      if (!isTransientError(tgError(err)) || attempt === retries) throw err;
-      await sleep(3000 * (attempt + 1));
-    }
-  }
-  throw lastErr;
-}
-
-async function leaveGroup(client: TelegramClient, entity: GroupEntity) {
-  try {
-    if (entity instanceof Api.Chat) {
-      await mtCall(
-        client,
-        new Api.messages.DeleteChatUser({ chatId: entity.id, userId: new Api.InputUserSelf() }),
-        { timeout: 15_000, floodSleepThreshold: 0 },
-      );
-    } else {
-      await mtCall(client, new Api.channels.LeaveChannel({ channel: entity }), { timeout: 15_000, floodSleepThreshold: 0 });
-    }
-  } catch {
-    /* best effort */
-  }
 }
 
 // ─── Targets ─────────────────────────────────────────────────────────────────
@@ -290,6 +199,8 @@ type InviteOutcome = {
   errorCode?: string;
   errorMessage?: string;
   seconds?: number;
+  /** the invite request itself reached Telegram (counts toward the invite limits) */
+  sent?: boolean;
 };
 
 const INVALID_TARGET_CODES = new Set([
@@ -355,6 +266,7 @@ async function inviteUser(
     if (missing) {
       return {
         status: "PRIVACY",
+        sent: true,
         errorCode: missing.premiumWouldAllowInvite ? "PREMIUM_REQUIRED" : "USER_PRIVACY_RESTRICTED",
         errorMessage: missing.premiumWouldAllowInvite
           ? "Only Telegram Premium users can add this user"
@@ -364,11 +276,13 @@ async function inviteUser(
     // A supergroup answers an invite of an existing member with an empty update list.
     const updates = result instanceof Api.messages.InvitedUsers ? result.updates : result;
     if (updates instanceof Api.Updates && updates.updates.length === 0) {
-      return { status: "ALREADY_MEMBER", errorCode: "ALREADY_IN_GROUP" };
+      return { status: "ALREADY_MEMBER", sent: true, errorCode: "ALREADY_IN_GROUP" };
     }
-    return { status: "SUCCESS" };
+    return { status: "SUCCESS", sent: true };
   } catch (err) {
-    return classifyInviteError(err);
+    const outcome = classifyInviteError(err);
+    // Telegram answered with an error → the request did reach it (timeouts are unknown, don't count)
+    return { ...outcome, sent: outcome.status !== "TRANSIENT" };
   }
 }
 
@@ -407,22 +321,32 @@ async function recordInvite(opts: {
 
 type OrderAccountRow = {
   id: string;
+  joinedAt: Date | null;
+  leftAt: Date | null;
+  joinedByUs: boolean;
   account: MtAccount & {
     id: string;
     phone: string | null;
     username: string | null;
     status: string;
+    floodWaitUntil: Date | null;
+    coolingUntil: Date | null;
+    lastUsedAt: Date | null;
   };
 };
 
-async function markOrderAccount(oaId: string, data: { skipped?: boolean; skipReason?: string | null }) {
-  await prisma.orderAccount.update({ where: { id: oaId }, data }).catch(() => undefined);
+/** Still inside the group from an earlier round of this order? */
+function isMember(oa: OrderAccountRow) {
+  return Boolean(oa.joinedAt && !oa.leftAt);
 }
 
 /** Skip for this run only (quota, flood wait…) or permanently for this order (no rights, dead…) */
 async function skipAccount(oaId: string, reason: string) {
   const temporary = TEMPORARY_REASONS.has(reason);
-  await markOrderAccount(oaId, { skipped: !temporary, skipReason: reason.slice(0, 200) });
+  await prisma.orderAccount
+    .update({ where: { id: oaId }, data: { skipped: !temporary, skipReason: reason.slice(0, 200) } })
+    .catch(() => undefined);
+  return temporary;
 }
 
 async function markAccountFailed(accountId: string, status: "DEAD_SESSION" | "BANNED", info: TgErrorInfo) {
@@ -436,23 +360,30 @@ interface RoundStats {
   processed: number;
   /** accounts that could not reach Telegram (proxy / network) */
   networkFailures: number;
+  /** accounts that actually connected this round */
+  connected: number;
 }
 
-/** Returns how many targets this account processed */
+/**
+ * One account's turn on an order. It claims a target *before* connecting, so
+ * an account never joins the group unless there is work for it, then keeps
+ * inviting until targets run out, its limits are reached or Telegram stops it.
+ */
 async function runAccountWorker(opts: {
   orderId: string;
   groupLink: string;
   oa: OrderAccountRow;
   stats: RoundStats;
+  settings: Settings;
 }): Promise<number> {
-  const { orderId, groupLink, oa, stats } = opts;
+  const { orderId, groupLink, oa, stats, settings } = opts;
   const account = oa.account;
   const name = label(account);
-  const settings = await getSettings();
+  const wasMember = isMember(oa);
 
-  const pre = await canAccountInvite(account.id);
+  const pre = await canAccountInvite(account.id, { needsJoin: !wasMember });
   if (!pre.ok) {
-    await skipAccount(oa.id, pre.reason || "unavailable");
+    await skipAccount(oa.id, pre.reason);
     return 0;
   }
 
@@ -461,10 +392,17 @@ async function runAccountWorker(opts: {
     await skipAccount(oa.id, "BUSY");
     return 0;
   }
-
   const slot = await tryAcquireGlobalSlot(redis, settings.maxConcurrentAccountsGlobal);
   if (!slot) {
     await releaseAccountLock(redis, account.id, lockToken);
+    return 0;
+  }
+
+  // Work first, connection second: no target → no connect, no join.
+  let held: ClaimedTarget | null = await claimNextTarget(orderId);
+  if (!held) {
+    await releaseAccountLock(redis, account.id, lockToken).catch(() => undefined);
+    await releaseGlobalSlot(redis, slot).catch(() => undefined);
     return 0;
   }
 
@@ -476,11 +414,14 @@ async function runAccountWorker(opts: {
   let client: TelegramClient | null = null;
   let group: JoinedGroup | null = null;
   let processed = 0;
+  /** true when this account will not be used for this order any more */
+  let doneForOrder = false;
   try {
     // ── connect + prove the login
     try {
       client = await createMtClient(account);
       const me = await connectAccount(client, CONNECT_TIMEOUT_MS);
+      stats.connected++;
       await prisma.account.update({
         where: { id: account.id },
         data: {
@@ -506,8 +447,8 @@ async function runAccountWorker(opts: {
       return 0;
     }
 
-    // ── join the group
-    await sleep(settings.joinDelayMs);
+    // ── join the group (or confirm membership)
+    if (!wasMember) await sleep(settings.joinDelayMs);
     try {
       group = await joinWithRetries(client, groupLink, settings.maxJoinRetries);
     } catch (err) {
@@ -535,35 +476,41 @@ async function runAccountWorker(opts: {
       return 0;
     }
 
-    await prisma.orderAccount.update({ where: { id: oa.id }, data: { joinedAt: new Date(), skipReason: null } });
-    const entity = group.entity;
-    await prisma.order.update({
-      where: { id: orderId },
-      data: { groupTitle: entity.title, groupId: String(entity.id) },
+    if (group.joinedNow) await recordJoin(account.id, orderId);
+    const joinedByUs = group.joinedNow || (oa.joinedByUs && wasMember);
+    await prisma.orderAccount.update({
+      where: { id: oa.id },
+      data: {
+        joinedAt: wasMember && oa.joinedAt ? oa.joinedAt : new Date(),
+        leftAt: null,
+        joinedByUs,
+        skipReason: null,
+      },
     });
+    oa.joinedAt = oa.joinedAt && wasMember ? oa.joinedAt : new Date();
+    oa.leftAt = null;
+    oa.joinedByUs = joinedByUs;
+    if (group.joinedNow) await logOrder(orderId, `${name} وارد گروه شد`);
+
+    const entity = group.entity;
+    await prisma.order.update({ where: { id: orderId }, data: { groupTitle: entity.title, groupId: String(entity.id) } });
 
     // ── invite loop
     const floodSleep = Math.min(settings.floodSleepThresholdSec, 60);
     let unknownStreak = 0;
-    while (!(await shouldStop(orderId))) {
-      const quota = await canAccountInvite(account.id);
-      if (!quota.ok) {
-        await skipAccount(oa.id, quota.reason || "unavailable");
-        if (quota.reason === "HOUR_LIMIT" || quota.reason === "DAY_LIMIT") {
-          await logOrder(orderId, `سقف دعوت ${name} پر شد (${quota.reason === "HOUR_LIMIT" ? "ساعتی" : "روزانه"})`);
-        }
-        break;
-      }
-
-      const target = await claimNextTarget(orderId);
-      if (!target) break;
+    while (held) {
+      if (await shouldStop(orderId)) break;
+      const target: ClaimedTarget = held;
 
       let outcome: InviteOutcome;
       let contactUser: Api.User | null = null;
       try {
         const resolved = await resolveTarget(client, target.value, target.kind);
         if (resolved.kind === "user") {
-          if (resolved.contactImported) contactUser = resolved.user;
+          if (resolved.contactImported) {
+            contactUser = resolved.user;
+            await recordContactImport(account.id, orderId);
+          }
           outcome = await inviteUser(client, entity, resolved.user, floodSleep);
         } else if (resolved.kind === "contact_limit") {
           outcome = { status: "CONTACT_LIMIT", errorCode: "CONTACT_LIMIT" };
@@ -574,34 +521,28 @@ async function runAccountWorker(opts: {
         outcome = classifyInviteError(err);
       }
       if (contactUser) await forgetContact(client, contactUser);
+      if (outcome.sent) await recordInviteSent(account.id, orderId, outcome.status === "SUCCESS");
 
+      // Account-level outcomes: the target goes back to the queue (finally releases `held`)
       switch (outcome.status) {
         case "ACCOUNT_FLOOD": {
-          await releaseClaim(target.id);
           const until = await applyFloodWait(account.id, outcome.seconds ?? 60);
           await skipAccount(oa.id, "FLOOD_WAIT");
-          await logOrder(
-            orderId,
-            `${name} فلود شد (${outcome.seconds ?? "?"} ثانیه) — تا ${until.toLocaleTimeString("fa-IR")} استراحت`,
-            "warn",
-          );
+          await logOrder(orderId, `${name} فلود شد (${outcome.seconds ?? "?"} ثانیه) — تا ${faTime(until)} استراحت`, "warn");
           return processed;
         }
         case "ACCOUNT_PEER_FLOOD":
-          await releaseClaim(target.id);
           await applyPeerFlood(account.id);
           await skipAccount(oa.id, "COOLING");
           await logOrder(orderId, `${name} محدودیت اسپم گرفت (${outcome.errorCode}) — موقتاً کنار گذاشته شد`, "warn");
           return processed;
-        case "CONTACT_LIMIT": {
-          await releaseClaim(target.id);
+        case "CONTACT_LIMIT":
           await applyRest(account.id, CONTACT_LIMIT_REST_SEC, "CONTACT_LIMIT: سقف افزودن مخاطب (شماره) پر شد");
           await skipAccount(oa.id, "CONTACT_LIMIT");
           await logOrder(orderId, `${name} به سقف افزودن شماره رسید — چند ساعت استراحت`, "warn");
           return processed;
-        }
         case "ACCOUNT_NO_RIGHTS":
-          await releaseClaim(target.id);
+          doneForOrder = true;
           await skipAccount(oa.id, `NO_INVITE_RIGHTS: ${outcome.errorCode}`);
           await logOrder(
             orderId,
@@ -610,14 +551,11 @@ async function runAccountWorker(opts: {
           );
           return processed;
         case "GROUP_FULL":
-          await releaseClaim(target.id);
           throw new OrderStop("full", TG_ERROR_FA.USERS_TOO_MUCH);
         case "ACCOUNT_DEAD":
-          await releaseClaim(target.id);
           throw codeError(outcome.errorCode || "SESSION_DEAD", outcome.errorMessage || "dead");
         case "TRANSIENT":
           // The request may still have reached Telegram; retrying later is safe (→ already member)
-          await releaseClaim(target.id);
           await logOrder(orderId, `قطعی ارتباط ${name}: ${outcome.errorMessage}`.slice(0, 400), "warn");
           return processed;
         default:
@@ -628,7 +566,6 @@ async function runAccountWorker(opts: {
         unknownStreak++;
         if (unknownStreak >= MAX_CONSECUTIVE_UNKNOWN) {
           // Something is wrong with this account/connection — don't burn more targets
-          await releaseClaim(target.id);
           await logOrder(orderId, `${name}: ${unknownStreak} خطای پیاپی (${outcome.errorCode}) — اکانت متوقف شد`, "warn");
           return processed;
         }
@@ -645,10 +582,28 @@ async function runAccountWorker(opts: {
         errorCode: outcome.errorCode,
         errorMessage: outcome.errorMessage,
       });
-      await bumpInviteCounters(account.id, finalStatus === "SUCCESS" || finalStatus === "ALREADY_MEMBER");
+      held = null;
       await prisma.orderAccount.update({ where: { id: oa.id }, data: { inviteCount: { increment: 1 } } });
+      if (!outcome.sent) {
+        await prisma.account.update({ where: { id: account.id }, data: { lastUsedAt: new Date() } });
+      }
       processed++;
 
+      // ── next target, if this account may keep going
+      const quota = await canAccountInvite(account.id);
+      if (!quota.ok) {
+        await skipAccount(oa.id, quota.reason);
+        if (quota.quota) {
+          await logOrder(
+            orderId,
+            `${name} به ${QUOTA_FA[quota.quota]} رسید${quota.until ? ` — دوباره از ${faTime(quota.until)}` : ""}`,
+          );
+        }
+        break;
+      }
+      // Claim first: when nothing is left the account is done at once, no idle pause
+      held = await claimNextTarget(orderId);
+      if (!held) break;
       await sleep(randomBetween(settings.inviteDelayMinMs, settings.inviteDelayMaxMs));
     }
 
@@ -658,6 +613,7 @@ async function runAccountWorker(opts: {
     const info = tgError(err);
     const dead = accountFailureStatus(info);
     if (dead) {
+      doneForOrder = true;
       await markAccountFailed(account.id, dead, info);
       await skipAccount(oa.id, dead);
       await logOrder(orderId, `${name} از دسترس خارج شد — ${faReason(info)}`, "error");
@@ -667,20 +623,30 @@ async function runAccountWorker(opts: {
     return processed;
   } finally {
     clearInterval(renewTimer);
-    if (client) {
-      // Leave only groups this run joined — never a group the account was already in (it may be an admin there)
-      if (group?.joinedNow) {
+    if (held) await releaseClaim(held.id).catch(() => undefined);
+
+    if (client && group && oa.joinedByUs && settings.leaveAfterOrder) {
+      // Stay while this order may still need the account (saves a re-join later);
+      // groups the account was already in before the order are never left.
+      const pending = await prisma.orderTarget.count({ where: { orderId, status: "PENDING" } }).catch(() => 1);
+      const status = await orderStatus(orderId).catch(() => undefined);
+      const orderOver = !status || (!RUNNABLE_ORDER_STATUSES.includes(status) && status !== "PAUSED");
+      if (doneForOrder || pending === 0 || orderOver) {
         await sleep(settings.leaveDelayMs);
-        await leaveGroup(client, group.entity);
-        await prisma.orderAccount.update({ where: { id: oa.id }, data: { leftAt: new Date() } }).catch(() => undefined);
+        try {
+          await leaveGroup(client, group.entity);
+          await prisma.orderAccount.update({ where: { id: oa.id }, data: { leftAt: new Date() } }).catch(() => undefined);
+        } catch {
+          /* the cleanup job retries accounts still marked as members */
+        }
       }
-      await closeMtClient(client);
     }
+    await closeMtClient(client);
     await releaseAccountLock(redis, account.id, lockToken).catch(() => undefined);
     await releaseGlobalSlot(redis, slot).catch(() => undefined);
-    if (processed > 0) await logOrder(orderId, `${name} کارش تمام شد (${processed} مورد)`);
+    if (processed > 0) await logOrder(orderId, `${name} کارش در این دور تمام شد (${processed} مورد)`);
     stats.processed += processed;
-    await sleep(settings.accountSwitchDelayMs);
+    if (client) await sleep(settings.accountSwitchDelayMs);
   }
 }
 
@@ -732,20 +698,73 @@ const STOP_MESSAGES: Record<OrderStop["reason"], string> = {
   stopped: "سفارش متوقف شد",
 };
 
+const ORDER_ACCOUNT_INCLUDE = {
+  account: {
+    select: {
+      id: true,
+      phone: true,
+      username: true,
+      status: true,
+      floodWaitUntil: true,
+      coolingUntil: true,
+      lastUsedAt: true,
+      ...MT_ACCOUNT_SELECT,
+    },
+  },
+} as const;
+
+async function loadOrderAccounts(orderId: string) {
+  return (await prisma.orderAccount.findMany({
+    where: { orderId, skipped: false },
+    include: ORDER_ACCOUNT_INCLUDE,
+    orderBy: { assignedAt: "asc" },
+  })) as OrderAccountRow[];
+}
+
+/**
+ * Attached accounts that could start right now. Accounts already inside the
+ * group come first (no join needed), then the least recently used.
+ */
+async function readyAccounts(rows: OrderAccountRow[], settings: Settings) {
+  const now = new Date();
+  const healthy = rows.filter(
+    (oa) =>
+      USABLE_STATUSES.includes(oa.account.status) &&
+      !(oa.account.floodWaitUntil && oa.account.floodWaitUntil > now) &&
+      !(oa.account.coolingUntil && oa.account.coolingUntil > now),
+  );
+  const usage = await getUsage(prisma, healthy.map((oa) => oa.account.id), now);
+  return healthy
+    .filter((oa) => !quotaBlock(usage.get(oa.account.id)!, settings, { needsJoin: !isMember(oa) }))
+    .sort((a, b) => {
+      const m = Number(isMember(b)) - Number(isMember(a));
+      if (m) return m;
+      return (a.account.lastUsedAt?.getTime() ?? 0) - (b.account.lastUsedAt?.getTime() ?? 0);
+    });
+}
+
+async function finishOrder(orderId: string, data: { status: "COMPLETED" | "FAILED"; errorMessage: string | null }, log: string) {
+  await prisma.order.update({
+    where: { id: orderId },
+    data: { ...data, finishedAt: new Date(), ...(data.status === "COMPLETED" ? { retryCount: 0 } : {}) },
+  });
+  await prisma.orderTarget.updateMany({ where: { orderId, status: "CLAIMED" }, data: { status: "PENDING" } });
+  await logOrder(orderId, log, data.status === "COMPLETED" ? "info" : "error");
+  await scheduleGroupLeave(orderId).catch(() => undefined);
+}
+
+async function waitAndRetry(orderId: string, retryCount: number, delayMs: number, message: string, log: string) {
+  await prisma.order.update({
+    where: { id: orderId },
+    data: { status: "QUEUED", retryCount, errorMessage: message },
+  });
+  await logOrder(orderId, log, "warn");
+  await requeueOrder(orderId, delayMs);
+}
+
 async function runOrder(orderId: string) {
   const settings = await getSettings();
-  const order = await prisma.order.findUnique({
-    where: { id: orderId },
-    include: {
-      accounts: {
-        where: { skipped: false },
-        include: {
-          account: { select: { id: true, phone: true, username: true, status: true, ...MT_ACCOUNT_SELECT } },
-        },
-        orderBy: { assignedAt: "asc" },
-      },
-    },
-  });
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
   if (!order || !RUNNABLE_ORDER_STATUSES.includes(order.status as OrderStatus)) return;
 
   // We hold the order lock, so any CLAIMED target is a leftover from a crash
@@ -753,11 +772,57 @@ async function runOrder(orderId: string) {
 
   const pendingCount = await prisma.orderTarget.count({ where: { orderId, status: "PENDING" } });
   if (!pendingCount) {
-    await prisma.order.update({
-      where: { id: orderId },
-      data: { status: "COMPLETED", finishedAt: new Date(), errorMessage: null },
-    });
-    await logOrder(orderId, "هدفی باقی نمانده — سفارش تمام شد");
+    await finishOrder(orderId, { status: "COMPLETED", errorMessage: null }, "هدفی باقی نمانده — سفارش تمام شد");
+    return;
+  }
+
+  // ── how many accounts should work at once: as few as the workload needs
+  const budget = Math.min(order.maxAccounts || settings.maxAccountsPerOrder, settings.maxAccountsPerOrder);
+  const capacity = perAccountCapacity(settings);
+  const parallelCap = Math.max(1, Math.min(settings.parallelAccountsPerOrder, settings.maxConcurrentAccountsGlobal));
+  const wanted = Math.max(1, Math.min(parallelCap, Math.ceil(pendingCount / capacity)));
+
+  let rows = await loadOrderAccounts(orderId);
+  let ready = await readyAccounts(rows, settings);
+  if (ready.length < wanted) {
+    const added = await attachMoreAccounts(orderId, wanted - ready.length, budget);
+    if (added > 0) {
+      rows = await loadOrderAccounts(orderId);
+      ready = await readyAccounts(rows, settings);
+      await logOrder(orderId, `${added} اکانت آزاد به سفارش اضافه شد`);
+    }
+  }
+
+  if (!ready.length) {
+    // Nothing can start right now — wait for flood waits / rolling limits to free up
+    if (!(await hasUsableAccounts())) {
+      await finishOrder(
+        orderId,
+        { status: "FAILED", errorMessage: "هیچ اکانت سالمی در استخر نیست" },
+        "هیچ اکانت سالمی در استخر نیست — سفارش متوقف شد",
+      );
+      return;
+    }
+    const attachedTotal = await prisma.orderAccount.count({ where: { orderId } });
+    const usableAttached = rows.filter((oa) => USABLE_STATUSES.includes(oa.account.status)).length;
+    if (!usableAttached && attachedTotal >= budget) {
+      await finishOrder(
+        orderId,
+        { status: "FAILED", errorMessage: `هر ${budget} اکانت مجاز این سفارش کنار گذاشته شدند` },
+        "سقف اکانت این سفارش پر شده و هیچ‌کدام قابل استفاده نیستند — تعداد اکانت سفارش را بیشتر کنید و تلاش مجدد بزنید",
+      );
+      return;
+    }
+    const next = await nextAccountAvailableAt();
+    const delayMs = next ? Math.min(Math.max(next.getTime() - Date.now(), 60_000), 30 * 60_000) : 15 * 60_000;
+    const at = faTime(new Date(Date.now() + delayMs));
+    await waitAndRetry(
+      orderId,
+      order.retryCount,
+      delayMs,
+      `${pendingCount} هدف منتظر آزاد شدن سهمیه اکانت‌ها`,
+      `همه اکانت‌ها در استراحت یا به سقف رسیده‌اند — بررسی دوباره حدود ${at}`,
+    );
     return;
   }
 
@@ -765,94 +830,95 @@ async function runOrder(orderId: string) {
     where: { id: orderId },
     data: { status: "RUNNING", startedAt: order.startedAt ?? new Date(), errorMessage: null },
   });
-  await logOrder(orderId, `اجرا شروع شد — ${pendingCount} هدف در انتظار`);
+  await logOrder(orderId, `اجرا: ${pendingCount} هدف در انتظار — ${Math.min(wanted, ready.length)} اکانت هم‌زمان`);
 
-  const accountSlots = order.accounts.filter(
-    (oa) => !["DEAD_SESSION", "BANNED", "DISABLED"].includes(oa.account.status),
-  ) as OrderAccountRow[];
-  const parallel = Math.max(1, Math.min(config.accountsPerOrder, settings.maxConcurrentAccountsGlobal, accountSlots.length));
-
-  const stats: RoundStats = { processed: 0, networkFailures: 0 };
+  const stats: RoundStats = { processed: 0, networkFailures: 0, connected: 0 };
   try {
-    await mapPool(accountSlots, parallel, async (oa) => {
+    await mapPool(ready, Math.min(wanted, ready.length), async (oa) => {
       if (await shouldStop(orderId)) return;
-      await runAccountWorker({ orderId, groupLink: order.groupLink, oa, stats });
+      // Targets all taken — don't even lock the remaining accounts
+      if (!(await prisma.orderTarget.count({ where: { orderId, status: "PENDING" } }))) return;
+      await runAccountWorker({ orderId, groupLink: order.groupLink, oa, stats, settings });
     });
   } catch (err) {
     if (err instanceof OrderStop) {
       const text = `${STOP_MESSAGES[err.reason]} — ${err.message}`.slice(0, 1000);
-      await prisma.order.update({
-        where: { id: orderId },
-        data: { status: "FAILED", finishedAt: new Date(), errorMessage: text },
-      });
-      await prisma.orderTarget.updateMany({ where: { orderId, status: "CLAIMED" }, data: { status: "PENDING" } });
-      await logOrder(orderId, text, "error");
+      await finishOrder(orderId, { status: "FAILED", errorMessage: text }, text);
       return;
     }
     throw err;
   }
-  const processed = stats.processed;
 
   const latest = await prisma.order.findUnique({ where: { id: orderId } });
   if (!latest) return;
   if (!RUNNABLE_ORDER_STATUSES.includes(latest.status as OrderStatus)) {
+    // Paused / cancelled meanwhile — a cancel cleans up the group memberships
+    if (latest.status === "CANCELLED") await scheduleGroupLeave(orderId).catch(() => undefined);
     await publishProgress(orderId);
     return;
   }
 
   const remaining = await prisma.orderTarget.count({ where: { orderId, status: "PENDING" } });
   if (remaining === 0) {
-    await prisma.order.update({
-      where: { id: orderId },
-      data: { status: "COMPLETED", finishedAt: new Date(), errorMessage: null, retryCount: 0 },
-    });
-    await logOrder(orderId, "سفارش با موفقیت تمام شد ✅");
+    await finishOrder(orderId, { status: "COMPLETED", errorMessage: null }, "سفارش با موفقیت تمام شد ✅");
     return;
   }
 
-  const networkDown = processed === 0 && stats.networkFailures > 0;
-
-  // Only rounds without any progress count toward giving up
-  const idleRetries = processed > 0 ? 0 : (latest.retryCount || 0) + 1;
-  if (idleRetries > MAX_IDLE_RETRIES) {
-    await prisma.order.update({
-      where: { id: orderId },
-      data: {
-        status: "FAILED",
-        finishedAt: new Date(),
-        errorMessage: networkDown
-          ? `${remaining} هدف باقی ماند — اتصال به تلگرام برقرار نشد (پروکسی را بررسی کنید)`
-          : `${remaining} هدف باقی ماند — اکانت آزادی پیدا نشد`,
-      },
-    });
-    await logOrder(orderId, `بعد از ${MAX_IDLE_RETRIES} تلاش بدون پیشرفت متوقف شد`, "error");
+  if (stats.processed > 0) {
+    // Progress — go straight on with the accounts that are still fresh
+    await prisma.order.update({ where: { id: orderId }, data: { status: "QUEUED", retryCount: 0, errorMessage: null } });
+    await requeueOrder(orderId, 3_000);
     return;
   }
 
-  const usable = order.maxAccounts || settings.maxAccountsPerOrder;
-  const added = networkDown ? 0 : await attachMoreAccounts(orderId, Math.max(1, Math.min(10, usable)));
-  let delayMs: number;
-  if (added > 0 || processed > 0) {
-    delayMs = 5_000;
-  } else if (networkDown) {
-    // Back off gently while the proxy / network is down: 1, 2, 4 … up to 15 minutes
-    delayMs = Math.min(60_000 * 2 ** Math.min(idleRetries - 1, 4), 15 * 60_000);
-  } else {
-    const next = await nextAccountAvailableAt();
-    delayMs = next ? Math.min(Math.max(next.getTime() - Date.now() + 5_000, 60_000), 30 * 60_000) : 5 * 60_000;
+  if (stats.connected === 0 && stats.networkFailures === 0) {
+    // No account even got to connect: busy in another order or all global slots taken — just wait
+    await waitAndRetry(
+      orderId,
+      latest.retryCount || 0,
+      45_000,
+      `${remaining} هدف در انتظار اکانت آزاد`,
+      "اکانت‌ها مشغول سفارش دیگری هستند یا ظرفیت اتصال هم‌زمان پر است — کمی بعد دوباره",
+    );
+    return;
   }
 
-  const waitText = networkDown ? "اتصال به تلگرام برقرار نشد (پروکسی؟)" : `${remaining} هدف در انتظار اکانت آزاد`;
-  await prisma.order.update({
-    where: { id: orderId },
-    data: { status: "QUEUED", retryCount: idleRetries, errorMessage: waitText },
-  });
-  await logOrder(
+  const networkDown = stats.networkFailures > 0 && stats.connected === 0;
+  const idle = (latest.retryCount || 0) + 1;
+  if (networkDown) {
+    if (idle > MAX_NETWORK_RETRIES) {
+      await finishOrder(
+        orderId,
+        { status: "FAILED", errorMessage: `${remaining} هدف باقی ماند — اتصال به تلگرام برقرار نشد (پروکسی را بررسی کنید)` },
+        `بعد از ${MAX_NETWORK_RETRIES} تلاش اتصال برقرار نشد`,
+      );
+      return;
+    }
+    // 1, 2, 4 … up to 15 minutes
+    const delayMs = Math.min(60_000 * 2 ** Math.min(idle - 1, 4), 15 * 60_000);
+    await waitAndRetry(
+      orderId,
+      idle,
+      delayMs,
+      "اتصال به تلگرام برقرار نشد (پروکسی؟)",
+      `اتصال به تلگرام برقرار نشد — تلاش دوباره حدود ${Math.round(delayMs / 60_000)} دقیقه دیگر`,
+    );
+    return;
+  }
+
+  if (idle > MAX_IDLE_RETRIES) {
+    await finishOrder(
+      orderId,
+      { status: "FAILED", errorMessage: `${remaining} هدف باقی ماند — اکانت‌ها نتوانستند پیشرفت کنند (رویدادها را ببینید)` },
+      `بعد از ${MAX_IDLE_RETRIES} دور بدون پیشرفت متوقف شد`,
+    );
+    return;
+  }
+  await waitAndRetry(
     orderId,
-    added > 0
-      ? `${added} اکانت جدید اضافه شد — ادامه کار`
-      : `${networkDown ? waitText : `${remaining} هدف باقی‌مانده`} — ادامه حدود ${Math.round(delayMs / 60_000) || 1} دقیقه دیگر`,
-    "warn",
+    idle,
+    60_000,
+    `${remaining} هدف در انتظار`,
+    `${remaining} هدف باقی‌مانده — دور بعد حدود ۱ دقیقه دیگر`,
   );
-  await requeueOrder(orderId, delayMs);
 }

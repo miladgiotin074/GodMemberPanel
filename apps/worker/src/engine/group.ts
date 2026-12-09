@@ -1,0 +1,128 @@
+import { isTransientError, tgError } from "@gmp/shared";
+import { Api, mtCall, type TelegramClient } from "../lib/teleproto";
+import { parseGroupLink, sleep } from "../lib/utils";
+
+export const RPC_TIMEOUT_MS = 30_000;
+
+export type GroupEntity = Api.Channel | Api.Chat;
+
+export interface JoinedGroup {
+  entity: GroupEntity;
+  /** false when the account was already a member before this call */
+  joinedNow: boolean;
+}
+
+/** Errors we raise ourselves, carrying an RPC-style code for tgError(). */
+export function codeError(code: string, message: string) {
+  return Object.assign(new Error(message), { errorMessage: code });
+}
+
+/** Pick the usable group out of a chats list (a migrated basic group points to its supergroup). */
+export function pickGroup(chats: Api.TypeChat[] | undefined): GroupEntity | null {
+  const list = chats ?? [];
+  const channel = list.find((c): c is Api.Channel => c instanceof Api.Channel);
+  if (channel) return channel;
+  const chat = list.find((c): c is Api.Chat => c instanceof Api.Chat && !c.deactivated);
+  if (chat) return chat;
+  if (list.some((c) => c instanceof Api.ChannelForbidden || c instanceof Api.ChatForbidden)) {
+    throw codeError("CHANNEL_PRIVATE", "The account is banned from this group");
+  }
+  return null;
+}
+
+async function joinByHash(client: TelegramClient, hash: string): Promise<JoinedGroup> {
+  // Already inside? CheckChatInvite answers without joining (no join action spent)
+  const before = await mtCall(client, new Api.messages.CheckChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
+  if (before instanceof Api.ChatInviteAlready) {
+    const entity = pickGroup([before.chat]);
+    if (entity) return { entity, joinedNow: false };
+  }
+  if (before instanceof Api.ChatInvite && before.requestNeeded) {
+    throw codeError("INVITE_REQUEST_SENT", "Joining this group needs admin approval");
+  }
+  try {
+    const updates = await mtCall(client, new Api.messages.ImportChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
+    const entity = pickGroup((updates as { chats?: Api.TypeChat[] }).chats);
+    if (entity) return { entity, joinedNow: true };
+  } catch (err) {
+    if (tgError(err).code !== "USER_ALREADY_PARTICIPANT") throw err;
+  }
+  const check = await mtCall(client, new Api.messages.CheckChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
+  if (check instanceof Api.ChatInviteAlready || check instanceof Api.ChatInvitePeek) {
+    const entity = pickGroup([check.chat]);
+    if (entity) return { entity, joinedNow: false };
+  }
+  throw codeError("JOIN_UNRESOLVED", "Joined but could not resolve the group");
+}
+
+async function resolvePublicGroup(client: TelegramClient, username: string): Promise<GroupEntity> {
+  const resolved = await mtCall(client, new Api.contacts.ResolveUsername({ username }), { timeout: RPC_TIMEOUT_MS });
+  if (resolved.peer instanceof Api.PeerUser) {
+    throw codeError("LINK_INVALID", "The link points to a user, not a group");
+  }
+  const entity = pickGroup(resolved.chats);
+  if (!entity) throw codeError("LINK_INVALID", "Group not found");
+  return entity;
+}
+
+async function joinByUsername(client: TelegramClient, username: string): Promise<JoinedGroup> {
+  const entity = await resolvePublicGroup(client, username);
+  if (entity instanceof Api.Chat) return { entity, joinedNow: false };
+  // ResolveUsername tells us whether this account is already inside
+  if (!entity.left) return { entity, joinedNow: false };
+  try {
+    const updates = await mtCall(client, new Api.channels.JoinChannel({ channel: entity }), { timeout: RPC_TIMEOUT_MS });
+    return { entity: pickGroup((updates as { chats?: Api.TypeChat[] }).chats) ?? entity, joinedNow: true };
+  } catch (err) {
+    if (tgError(err).code === "USER_ALREADY_PARTICIPANT") return { entity, joinedNow: false };
+    throw err;
+  }
+}
+
+export async function joinGroup(client: TelegramClient, link: string): Promise<JoinedGroup> {
+  const parsed = parseGroupLink(link);
+  if (parsed.hash) return joinByHash(client, parsed.hash);
+  if (parsed.username) return joinByUsername(client, parsed.username);
+  throw codeError("LINK_INVALID", "Invalid group link");
+}
+
+export async function joinWithRetries(client: TelegramClient, link: string, retries: number) {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await joinGroup(client, link);
+    } catch (err) {
+      lastErr = err;
+      // Only connection hiccups are worth retrying right away
+      if (!isTransientError(tgError(err)) || attempt === retries) throw err;
+      await sleep(3000 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+/** The group behind a link if this account is currently a member of it, else null. Never joins. */
+export async function findMemberGroup(client: TelegramClient, link: string): Promise<GroupEntity | null> {
+  const parsed = parseGroupLink(link);
+  if (parsed.hash) {
+    const check = await mtCall(client, new Api.messages.CheckChatInvite({ hash: parsed.hash }), { timeout: RPC_TIMEOUT_MS });
+    return check instanceof Api.ChatInviteAlready ? pickGroup([check.chat]) : null;
+  }
+  if (parsed.username) {
+    const entity = await resolvePublicGroup(client, parsed.username);
+    if (entity instanceof Api.Channel && entity.left) return null;
+    return entity;
+  }
+  return null;
+}
+
+export async function leaveGroup(client: TelegramClient, entity: GroupEntity) {
+  if (entity instanceof Api.Chat) {
+    await mtCall(client, new Api.messages.DeleteChatUser({ chatId: entity.id, userId: new Api.InputUserSelf() }), {
+      timeout: 15_000,
+      floodSleepThreshold: 0,
+    });
+  } else {
+    await mtCall(client, new Api.channels.LeaveChannel({ channel: entity }), { timeout: 15_000, floodSleepThreshold: 0 });
+  }
+}

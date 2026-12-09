@@ -29,6 +29,11 @@ export async function ensureSettings() {
       apiId: config.tgApiId || 0,
       apiHash: config.tgApiHash || "",
       ...DEFAULT_RATE_LIMITS,
+      // Older installs configured this in .env
+      parallelAccountsPerOrder:
+        Number(process.env.ORDER_PARALLEL_ACCOUNTS) > 0
+          ? Math.min(100, Number(process.env.ORDER_PARALLEL_ACCOUNTS))
+          : DEFAULT_RATE_LIMITS.parallelAccountsPerOrder,
     },
   });
 }
@@ -55,6 +60,10 @@ export function settingsToPublic(s: Awaited<ReturnType<typeof getSettings>>) {
     accountSwitchDelayMs: s.accountSwitchDelayMs,
     maxInvitesPerAccountPerHour: s.maxInvitesPerAccountPerHour,
     maxInvitesPerAccountPerDay: s.maxInvitesPerAccountPerDay,
+    maxAddsPerAccount24h: s.maxAddsPerAccount24h,
+    maxJoinsPerAccount24h: s.maxJoinsPerAccount24h,
+    parallelAccountsPerOrder: s.parallelAccountsPerOrder,
+    leaveAfterOrder: s.leaveAfterOrder,
     maxConcurrentAccountsGlobal: s.maxConcurrentAccountsGlobal,
     maxAccountsPerOrder: s.maxAccountsPerOrder,
     floodSleepThresholdSec: s.floodSleepThresholdSec,

@@ -75,8 +75,17 @@ model Settings {
   joinDelayMs                Int     @default(3000)
   leaveDelayMs               Int     @default(2000)
   accountSwitchDelayMs       Int     @default(1500)
+  /// Invite requests sent per account in a rolling hour / 24 hours (successful or not)
   maxInvitesPerAccountPerHour Int    @default(40)
   maxInvitesPerAccountPerDay Int     @default(200)
+  /// Successful adds per account in a rolling 24 hours
+  maxAddsPerAccount24h       Int     @default(40)
+  /// Group joins per account in a rolling 24 hours
+  maxJoinsPerAccount24h      Int     @default(20)
+  /// Accounts working on one order at the same time
+  parallelAccountsPerOrder   Int     @default(5)
+  /// Leave the group once the order no longer needs the account
+  leaveAfterOrder            Boolean @default(true)
   maxConcurrentAccountsGlobal Int    @default(20)
   maxAccountsPerOrder        Int     @default(50)
   floodSleepThresholdSec     Int     @default(60)
@@ -107,6 +116,7 @@ model Account {
   statusReason    String?
   floodWaitUntil  DateTime?
   coolingUntil    DateTime?
+  /// Deprecated: limits are computed from AccountActivity (rolling windows)
   invitesToday    Int           @default(0)
   invitesHour     Int           @default(0)
   invitesResetDay DateTime?
@@ -120,6 +130,7 @@ model Account {
 
   orderAccounts OrderAccount[]
   invites       InviteResult[]
+  activities    AccountActivity[]
 
   @@index([status])
   @@index([lastUsedAt])
@@ -178,6 +189,8 @@ model OrderAccount {
   assignedAt   DateTime  @default(now())
   joinedAt     DateTime?
   leftAt       DateTime?
+  /// The account joined the group for this order (so it may leave it again)
+  joinedByUs   Boolean   @default(false)
   skipped      Boolean   @default(false)
   skipReason   String?
   inviteCount  Int       @default(0)
@@ -187,6 +200,27 @@ model OrderAccount {
 
   @@unique([orderId, accountId])
   @@index([accountId])
+}
+
+enum ActivityKind {
+  INVITE
+  ADD
+  JOIN
+  CONTACT
+}
+
+/// One row per action an account performed — the source of all rolling limits
+model AccountActivity {
+  id        String       @id @default(cuid())
+  accountId String
+  kind      ActivityKind
+  orderId   String?
+  createdAt DateTime     @default(now())
+
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, kind, createdAt])
+  @@index([kind, createdAt])
 }
 
 model InviteResult {

@@ -1,4 +1,4 @@
-import { prisma } from "@gmp/db";
+import { findAvailableAccounts, perAccountCapacity, prisma } from "@gmp/db";
 import { accountFailureStatus, isTransientError, statusAfterHealthyCheck, TG_ERROR_FA, tgError } from "@gmp/shared";
 import { getFreezeInfo, phoneOf } from "@gmp/shared/mtproto";
 import { withAccountLock, withMtClient } from "./teleproto";
@@ -61,50 +61,29 @@ export async function healthCheckAccount(accountId: string) {
   return result;
 }
 
-/** Accounts that can be used right now (status + cooldowns + remaining quota). */
+/** Accounts that can start inviting right now (status, cooldowns and every rolling limit). */
 export async function pickAccountsForOrder(limit: number, excludeIds: string[] = []) {
-  if (limit <= 0) return [];
   const settings = await getSettings();
-  const now = new Date();
-  const dayStart = new Date(now);
-  dayStart.setHours(0, 0, 0, 0);
-  const hourStart = new Date(now);
-  hourStart.setMinutes(0, 0, 0);
-
-  const accounts = await prisma.account.findMany({
-    where: {
-      status: { in: ["ACTIVE", "COOLING", "FLOOD_WAIT"] },
-      ...(excludeIds.length ? { id: { notIn: excludeIds } } : {}),
-      AND: [
-        { OR: [{ floodWaitUntil: null }, { floodWaitUntil: { lte: now } }] },
-        { OR: [{ coolingUntil: null }, { coolingUntil: { lte: now } }] },
-      ],
-    },
-    orderBy: [{ lastUsedAt: { sort: "asc", nulls: "first" } }, { successCount: "desc" }],
-    take: Math.max(limit * 3, 30),
-    select: {
-      id: true,
-      invitesHour: true,
-      invitesToday: true,
-      invitesResetHour: true,
-      invitesResetDay: true,
-    },
-  });
-
-  return accounts
-    .filter((a) => {
-      const invitesHour = !a.invitesResetHour || a.invitesResetHour < hourStart ? 0 : a.invitesHour;
-      const invitesToday = !a.invitesResetDay || a.invitesResetDay < dayStart ? 0 : a.invitesToday;
-      return (
-        invitesHour < settings.maxInvitesPerAccountPerHour &&
-        invitesToday < settings.maxInvitesPerAccountPerDay
-      );
-    })
-    .slice(0, limit);
+  return findAvailableAccounts(prisma, settings, { limit, excludeIds, needsJoin: true });
 }
 
 /** Count of accounts that could start inviting right now. */
 export async function countAvailableAccounts() {
   const settings = await getSettings();
   return (await pickAccountsForOrder(Math.max(settings.maxAccountsPerOrder, 1000))).length;
+}
+
+/** Any account that could ever work again (not dead / banned / disabled)? */
+export async function hasUsableAccounts() {
+  return (await prisma.account.count({ where: { status: { in: ["ACTIVE", "COOLING", "FLOOD_WAIT"] } } })) > 0;
+}
+
+/**
+ * Accounts to put on an order for `pending` targets: as many as can usefully
+ * work at once — one account handles up to its limit, more only join in when
+ * the workload is bigger. The worker attaches more later when these run out.
+ */
+export function accountsWantedFor(pending: number, settings: Awaited<ReturnType<typeof getSettings>>, budget: number) {
+  const parallel = Math.max(1, Math.min(settings.parallelAccountsPerOrder, settings.maxConcurrentAccountsGlobal));
+  return Math.max(1, Math.min(parallel, budget, Math.ceil(pending / perAccountCapacity(settings))));
 }

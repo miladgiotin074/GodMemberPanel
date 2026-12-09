@@ -1,10 +1,11 @@
 import type { FastifyPluginAsync } from "fastify";
-import { prisma, type Prisma } from "@gmp/db";
+import { getUsage, prisma, type Prisma } from "@gmp/db";
 import type { z } from "zod";
 import { bulkImportAccountsSchema, importAccountSchema } from "@gmp/shared";
 import { canonicalSession, parseSessionString, SessionFormatError, type ParsedSession } from "@gmp/shared/session";
 import { enqueueAccountHealth } from "../lib/queue";
 import { healthCheckAccount } from "../lib/accounts";
+import { getSettings } from "../lib/settings";
 
 const ACCOUNT_STATUSES = ["ACTIVE", "COOLING", "FLOOD_WAIT", "BANNED", "DEAD_SESSION", "DISABLED"];
 
@@ -192,6 +193,7 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
         : {}),
     };
 
+    const settings = await getSettings();
     const [accounts, stats] = await Promise.all([
       prisma.account.findMany({
         where,
@@ -206,10 +208,6 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
           statusReason: true,
           floodWaitUntil: true,
           coolingUntil: true,
-          invitesToday: true,
-          invitesHour: true,
-          invitesResetDay: true,
-          invitesResetHour: true,
           lastUsedAt: true,
           lastHealthAt: true,
           successCount: true,
@@ -220,19 +218,26 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
       prisma.account.groupBy({ by: ["status"], _count: true }),
     ]);
 
-    // Counters are only reset when an account is used; show the effective values.
-    const now = new Date();
-    const dayStart = new Date(now);
-    dayStart.setHours(0, 0, 0, 0);
-    const hourStart = new Date(now);
-    hourStart.setMinutes(0, 0, 0);
+    // Rolling usage against the limits (same numbers the worker enforces)
+    const usage = await getUsage(prisma, accounts.map((a) => a.id));
 
     return {
-      accounts: accounts.map(({ invitesResetDay, invitesResetHour, ...a }) => ({
-        ...a,
-        invitesToday: !invitesResetDay || invitesResetDay < dayStart ? 0 : a.invitesToday,
-        invitesHour: !invitesResetHour || invitesResetHour < hourStart ? 0 : a.invitesHour,
-      })),
+      accounts: accounts.map((a) => {
+        const u = usage.get(a.id)!;
+        return {
+          ...a,
+          usage: u,
+          // kept for older panel builds
+          invitesToday: u.invites24h,
+          invitesHour: u.invites1h,
+        };
+      }),
+      limits: {
+        invitesPerHour: settings.maxInvitesPerAccountPerHour,
+        invitesPer24h: settings.maxInvitesPerAccountPerDay,
+        addsPer24h: settings.maxAddsPerAccount24h,
+        joinsPer24h: settings.maxJoinsPerAccount24h,
+      },
       stats: Object.fromEntries(stats.map((s) => [s.status, s._count])),
     };
   });

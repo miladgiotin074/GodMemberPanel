@@ -51,8 +51,15 @@ export const statusLabel: Record<string, string> = {
 
 /** Human readable reasons for account skip / invite error codes */
 export const reasonLabel: Record<string, string> = {
-  HOUR_LIMIT: "سقف ساعتی پر شد",
-  DAY_LIMIT: "سقف روزانه پر شد",
+  HOUR_LIMIT: "سقف دعوت ساعتی پر شد",
+  DAY_LIMIT: "سقف دعوت ۲۴ ساعته پر شد",
+  ADD_LIMIT: "سقف ادد ۲۴ ساعته پر شد",
+  JOIN_LIMIT: "سقف عضویت در گروه پر شد",
+  CONTACT_LIMIT: "سقف افزودن شماره پر شد",
+  NOT_A_USER: "یوزرنیم مال گروه/کانال است",
+  USER_DELETED: "اکانت حذف شده",
+  ALREADY_IN_GROUP: "از قبل عضو گروه است",
+  USERNAME_NOT_OCCUPIED: "یوزرنیم وجود ندارد",
   FLOOD_WAIT: "فلود — در استراحت",
   COOLING: "محدودیت اسپم — در استراحت",
   BUSY: "مشغول سفارش دیگر",
