@@ -34,52 +34,27 @@ export const updateSettingsSchema = proxySettingsSchema
   .merge(telegramApiSettingsSchema.partial());
 
 export const importAccountSchema = z.object({
-  phone: z.string().min(5).optional(),
-  sessionString: z.string().min(10),
-  label: z.string().optional(),
+  phone: z.string().trim().min(5).max(32).optional(),
+  sessionString: z.string().trim().min(10),
+  label: z.string().trim().max(100).optional(),
 });
 
 export const bulkImportAccountsSchema = z.object({
-  items: z.array(importAccountSchema).min(1),
+  items: z.array(importAccountSchema).min(1).max(5000),
 });
 
 export const createOrderSchema = z.object({
-  title: z.string().min(1).max(200).optional(),
-  groupLink: z.string().min(3),
-  targetsText: z.string().min(1),
-  maxAccounts: z.coerce.number().int().positive().optional(),
+  title: z.string().trim().max(200).optional(),
+  groupLink: z.string().trim().min(3).max(300),
+  targetsText: z.string().min(1).max(2_000_000),
+  maxAccounts: z.coerce.number().int().positive().max(10_000).optional(),
 });
 
 export const addAdminSchema = z.object({
-  telegramId: z.string().min(1),
+  telegramId: z.string().trim().regex(/^\d{3,20}$/, "Telegram ID must be numeric"),
   username: z.string().optional(),
   displayName: z.string().optional(),
   role: z.enum(["SUPER_ADMIN", "ADMIN"]).default("ADMIN"),
 });
 
-export const parseTargets = (raw: string) => {
-  const lines = raw
-    .split(/[\n,;\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const seen = new Set<string>();
-  const targets: { value: string; kind: "USERNAME" | "PHONE" }[] = [];
-
-  for (const line of lines) {
-    let value = line.replace(/^@/, "");
-    if (!value || seen.has(value.toLowerCase())) continue;
-    seen.add(value.toLowerCase());
-
-    const digits = value.replace(/[\s\-()]/g, "");
-    const isPhone = /^\+?\d{8,15}$/.test(digits);
-    if (isPhone) {
-      value = digits.startsWith("+") ? digits : `+${digits}`;
-      targets.push({ value, kind: "PHONE" });
-    } else if (/^[a-zA-Z][\w\d_]{3,31}$/.test(value) || /^[a-zA-Z0-9_]{5,32}$/.test(value)) {
-      targets.push({ value, kind: "USERNAME" });
-    }
-  }
-
-  return targets;
-};
+export { parseTargets, parseTargetsDetailed, parseGroupLink, isValidGroupLink, type ParsedTarget } from "./parse";

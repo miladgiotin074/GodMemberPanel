@@ -72,3 +72,8 @@ export interface OrderProgressEvent {
   message?: string;
   at: string;
 }
+
+/** Order states from which the worker may (re)start processing */
+export const RUNNABLE_ORDER_STATUSES: OrderStatus[] = ["PENDING", "QUEUED", "RUNNING"];
+/** Order states that are final */
+export const TERMINAL_ORDER_STATUSES: OrderStatus[] = ["COMPLETED", "FAILED", "CANCELLED"];

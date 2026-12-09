@@ -131,3 +131,25 @@ input:focus-visible, textarea:focus-visible { outline: none; }
     transition: none !important;
   }
 }
+
+.fade-in { animation: fade 0.18s ease; }
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+
+.toast-in { animation: toast 0.22s cubic-bezier(.2,.9,.3,1.2); }
+@keyframes toast {
+  from { opacity: 0; transform: translateY(12px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+
+.live-dot { animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+
+.tabular-nums { font-variant-numeric: tabular-nums; }
+
+@media (hover: hover) {
+  .press:hover { filter: brightness(1.08); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-in, .toast-in, .live-dot { animation: none !important; }
+}

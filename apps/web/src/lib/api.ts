@@ -1,4 +1,4 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000";
+export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000";
 
 export type AdminSession = {
   token: string;
@@ -11,7 +11,16 @@ export type AdminSession = {
   };
 };
 
-function getToken(): string | null {
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+  ) {
+    super(message);
+  }
+}
+
+export function getToken(): string | null {
   if (typeof window === "undefined") return null;
   return localStorage.getItem("gmp_token");
 }
@@ -24,6 +33,7 @@ export function setSession(session: AdminSession) {
 export function clearSession() {
   localStorage.removeItem("gmp_token");
   localStorage.removeItem("gmp_admin");
+  localStorage.removeItem("gmp_init_data");
 }
 
 export function getStoredAdmin() {
@@ -37,48 +47,101 @@ export function getStoredAdmin() {
   }
 }
 
-export async function api<T = unknown>(
-  path: string,
-  options: RequestInit & { initData?: string } = {},
-): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  headers.set("Content-Type", "application/json");
+let reloginPromise: Promise<boolean> | null = null;
+
+/** Token expired: get a new one with the (fresh) Telegram initData — once, shared by parallel calls */
+async function relogin(): Promise<boolean> {
+  const initData = typeof window !== "undefined" ? window.Telegram?.WebApp?.initData : "";
+  if (!initData) return false;
+  reloginPromise ??= (async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/auth/telegram`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ initData }),
+      });
+      if (!res.ok) return false;
+      setSession((await res.json()) as AdminSession);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setTimeout(() => (reloginPromise = null), 0);
+    }
+  })();
+  return reloginPromise;
+}
+
+type ApiOptions = Omit<RequestInit, "body"> & { body?: unknown; initData?: string; timeoutMs?: number };
+
+export async function api<T = unknown>(path: string, options: ApiOptions = {}, retried = false): Promise<T> {
+  const { body, initData: explicitInit, timeoutMs = 30_000, ...init } = options;
+  const headers = new Headers(init.headers || {});
+  // Only declare JSON when there is a body: Fastify rejects empty JSON bodies.
+  if (body !== undefined) headers.set("Content-Type", "application/json");
 
   const token = getToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
+  const initData = explicitInit || (typeof window !== "undefined" ? window.Telegram?.WebApp?.initData || "" : "");
+  if (initData && !token) headers.set("x-telegram-init-data", initData);
 
-  const initData =
-    options.initData ||
-    (typeof window !== "undefined"
-      ? window.Telegram?.WebApp?.initData || localStorage.getItem("gmp_init_data") || ""
-      : "");
-  if (initData) headers.set("x-telegram-init-data", initData);
-
-  const res = await fetch(`${API_URL}${path}`, {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      ...init,
+      headers,
+      body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+      signal: init.signal ?? controller.signal,
+    });
+  } catch (err) {
+    if ((err as Error)?.name === "AbortError") throw new ApiError("سرور دیر جواب داد. دوباره تلاش کنید.", 0);
+    throw new ApiError("اتصال به سرور برقرار نشد. اینترنت یا سرور را بررسی کنید.", 0);
+  } finally {
+    clearTimeout(timer);
+  }
 
   const newToken = res.headers.get("x-access-token");
   if (newToken) localStorage.setItem("gmp_token", newToken);
 
+  if (res.status === 401 && !retried && (await relogin())) {
+    return api<T>(path, options, true);
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(readableError(data, res.statusText));
+    if (res.status === 401 && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("gmp:unauthorized"));
+    }
+    throw new ApiError(readableError(data, res.status), res.status);
   }
   return data as T;
 }
 
 const knownErrors: Record<string, string> = {
   "No valid usernames or phone numbers found": "یوزرنیم یا شماره معتبری پیدا نشد",
-  "No available accounts in pool": "اکانت آماده‌ای در استخر نیست",
+  "No available accounts in pool": "الان اکانت آزادی در استخر نیست (همه در استراحت، سقف یا خاموش هستند)",
+  "Invalid group link": "لینک گروه معتبر نیست",
   "Not found": "پیدا نشد",
-  Unauthorized: "دسترسی ندارید",
+  Unauthorized: "نشست شما منقضی شده؛ پنل را دوباره از ربات باز کنید",
+  "Invalid Telegram initData": "اعتبار ورود تلگرام منقضی شده؛ پنل را دوباره از ربات باز کنید",
+  "Not an admin": "شما ادمین این پنل نیستید",
+  Forbidden: "اجازه این کار را ندارید",
   "text required": "متن خالی است",
   "No valid rows": "ردیف معتبری پیدا نشد",
   "Only SUPER_ADMIN can update settings": "فقط سوپرادمین می‌تواند تنظیمات را ذخیره کند",
-  "Request failed": "خطا در ارتباط با سرور",
-  "Dev login failed": "ورود آزمایشی ناموفق بود",
+  "This session is already in the pool": "این سشن قبلاً اضافه شده است",
+  "Nothing left to retry": "هدفی برای تلاش مجدد باقی نمانده",
+  "Minimum invite delay cannot be larger than the maximum": "حداقل تأخیر دعوت نباید از حداکثر بیشتر باشد",
+  "Hourly limit cannot be larger than the daily limit": "سقف ساعتی نباید از سقف روزانه بیشتر باشد",
+  "You cannot demote or disable yourself": "نمی‌توانید خودتان را غیرفعال یا تنزل دهید",
+  "At least one active super admin is required": "حداقل یک سوپرادمین فعال لازم است",
+  "Cannot delete yourself": "نمی‌توانید خودتان را حذف کنید",
+  "Telegram ID must be numeric": "آیدی تلگرام باید عددی باشد",
+  "Already exists": "این مورد از قبل وجود دارد",
+  "Internal server error": "خطای داخلی سرور",
+  "Invalid JSON body": "درخواست نامعتبر",
 };
 
 const fieldNames: Record<string, string> = {
@@ -92,37 +155,53 @@ const fieldNames: Record<string, string> = {
   apiId: "api_id",
   apiHash: "api_hash",
   telegramId: "آیدی تلگرام",
+  title: "عنوان",
 };
 
 function translate(message: string) {
-  return knownErrors[message] || message || "خطا در ارتباط با سرور";
+  if (knownErrors[message]) return knownErrors[message];
+  const m = message.match(/^Cannot (\w+) from (\w+)$/);
+  if (m) return `این کار در وضعیت فعلی سفارش (${m[2]}) ممکن نیست`;
+  return message || "خطا در ارتباط با سرور";
 }
 
-function readableError(data: unknown, statusText: string) {
-  if (!data || typeof data !== "object") return translate(statusText || "Request failed");
+function readableError(data: unknown, status: number) {
+  const fallback = status >= 500 ? "خطای داخلی سرور" : "خطا در ارتباط با سرور";
+  if (!data || typeof data !== "object") return fallback;
   const err = (data as { error?: unknown }).error;
   if (typeof err === "string") return translate(err);
   if (err && typeof err === "object") {
     const flat = err as { formErrors?: string[]; fieldErrors?: Record<string, string[]> };
     const fields = Object.entries(flat.fieldErrors || {}).flatMap(([key, msgs]) =>
-      (msgs || []).map((m) => `${fieldNames[key] || key}: ${m}`),
+      (msgs || []).map((m) => `${fieldNames[key] || key}: ${translate(m)}`),
     );
-    const parts = [...(flat.formErrors || []), ...fields];
+    const parts = [...(flat.formErrors || []).map(translate), ...fields];
     if (parts.length) return parts.join(" · ");
   }
-  return translate(statusText || "Request failed");
+  return fallback;
 }
 
 export async function loginWithTelegram(initData: string) {
-  const data = await api<AdminSession>("/api/auth/telegram", {
+  const res = await fetch(`${API_URL}/api/auth/telegram`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ initData }),
-    initData,
+  }).catch(() => {
+    throw new ApiError("اتصال به سرور برقرار نشد. اینترنت یا سرور را بررسی کنید.", 0);
   });
-  setSession(data);
-  localStorage.setItem("gmp_init_data", initData);
-  return data;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(readableError(data, res.status), res.status);
+  setSession(data as AdminSession);
+  return data as AdminSession;
 }
+
+type TelegramButton = {
+  show: () => void;
+  hide: () => void;
+  onClick: (cb: () => void) => void;
+  offClick: (cb: () => void) => void;
+  isVisible?: boolean;
+};
 
 declare global {
   interface Window {
@@ -130,21 +209,24 @@ declare global {
       WebApp?: {
         initData: string;
         initDataUnsafe: { user?: { id: number; first_name?: string; username?: string } };
+        platform?: string;
+        version?: string;
         ready: () => void;
         expand: () => void;
         close: () => void;
+        isVersionAtLeast?: (v: string) => boolean;
         setHeaderColor?: (color: string) => void;
         setBackgroundColor?: (color: string) => void;
+        setBottomBarColor?: (color: string) => void;
         disableVerticalSwipes?: () => void;
+        enableClosingConfirmation?: () => void;
+        disableClosingConfirmation?: () => void;
+        openTelegramLink?: (url: string) => void;
+        showConfirm?: (message: string, cb: (ok: boolean) => void) => void;
         themeParams: Record<string, string>;
         colorScheme: "light" | "dark";
-        MainButton: {
-          text: string;
-          show: () => void;
-          hide: () => void;
-          onClick: (cb: () => void) => void;
-          offClick: (cb: () => void) => void;
-        };
+        BackButton?: TelegramButton;
+        MainButton: TelegramButton & { text: string };
         HapticFeedback?: {
           impactOccurred: (style: "light" | "medium" | "heavy" | "rigid" | "soft") => void;
           notificationOccurred: (type: "error" | "success" | "warning") => void;

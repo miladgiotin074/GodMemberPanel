@@ -112,6 +112,7 @@ model Account {
   invites       InviteResult[]
 
   @@index([status])
+  @@index([lastUsedAt])
   @@index([floodWaitUntil])
   @@index([coolingUntil])
 }
@@ -193,7 +194,9 @@ model InviteResult {
   account Account?    @relation(fields: [accountId], references: [id], onDelete: SetNull)
 
   @@index([orderId, status])
+  @@index([targetId, createdAt])
   @@index([accountId])
+  @@index([createdAt])
 }
 
 model OrderLog {

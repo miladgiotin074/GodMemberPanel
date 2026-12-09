@@ -1,45 +1,71 @@
 import { Worker } from "bullmq";
 import {
   QUEUE_NAMES,
+  RUNNABLE_ORDER_STATUSES,
   type OrderJobPayload,
   type AccountHealthJobPayload,
 } from "@gmp/shared";
+import { prisma } from "@gmp/db";
 import { config } from "./config";
-import { createRedis } from "./lib/redis";
+import { createRedis, redis } from "./lib/redis";
 import { processOrder } from "./engine/invite";
 import { processAccountHealth } from "./jobs/health";
-import { logOrder } from "./lib/progress";
-import { prisma } from "@gmp/db";
+import { logOrder, publishProgress } from "./lib/progress";
+import { ordersQueue, requeueOrder } from "./lib/queue";
+
+/**
+ * Orders left RUNNING/QUEUED without any job (worker crashed, job removed,
+ * Redis flushed…) would hang forever — put them back in the queue on boot.
+ */
+async function recoverOrphanedOrders() {
+  const orders = await prisma.order.findMany({
+    where: { status: { in: ["RUNNING", "QUEUED", "PENDING"] } },
+    select: { id: true },
+  });
+  if (!orders.length) return;
+  const jobs = await ordersQueue.getJobs(["active", "waiting", "delayed", "prioritized"], 0, 5000);
+  const covered = new Set(jobs.filter(Boolean).map((j) => j.data?.orderId));
+  for (const order of orders) {
+    if (covered.has(order.id)) continue;
+    await prisma.order.update({ where: { id: order.id }, data: { status: "QUEUED" } });
+    await requeueOrder(order.id, 2_000);
+    await logOrder(order.id, "ورکر دوباره راه‌اندازی شد — سفارش به صف برگشت", "warn").catch(() => undefined);
+    console.log(`[worker] recovered orphaned order ${order.id}`);
+  }
+}
 
 async function main() {
-  const connection = createRedis();
-
   const orderWorker = new Worker<OrderJobPayload>(
     QUEUE_NAMES.ORDERS,
     async (job) => {
       const { orderId } = job.data;
-      console.log(`[worker] processing order ${orderId}`);
+      console.log(`[worker] processing order ${orderId} (job ${job.id})`);
       try {
-        await processOrder(orderId);
+        await processOrder(orderId, job.id);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         console.error(`[worker] order ${orderId} failed`, err);
-        await prisma.order.update({
-          where: { id: orderId },
-          data: {
-            status: "FAILED",
-            errorMessage: message.slice(0, 1000),
-            finishedAt: new Date(),
-          },
-        });
-        await logOrder(orderId, `Fatal worker error: ${message}`, "error");
+        // Never overwrite a pause/cancel the admin made meanwhile
+        await prisma.order
+          .updateMany({
+            where: { id: orderId, status: { in: RUNNABLE_ORDER_STATUSES } },
+            data: { status: "FAILED", errorMessage: message.slice(0, 1000), finishedAt: new Date() },
+          })
+          .catch(() => undefined);
+        await prisma.orderTarget
+          .updateMany({ where: { orderId, status: "CLAIMED" }, data: { status: "PENDING" } })
+          .catch(() => undefined);
+        await logOrder(orderId, `خطای داخلی ورکر: ${message}`, "error").catch(() => undefined);
+        await publishProgress(orderId).catch(() => undefined);
         throw err;
       }
     },
     {
-      connection,
+      connection: createRedis(),
       concurrency: config.concurrency,
-      lockDuration: 600_000,
+      // Long running jobs: keep the BullMQ lock alive well past one invite cycle
+      lockDuration: 10 * 60_000,
+      maxStalledCount: 3,
     },
   );
 
@@ -58,9 +84,35 @@ async function main() {
   orderWorker.on("failed", (job, err) => {
     console.error("[worker] order job failed", job?.id, err.message);
   });
+  orderWorker.on("error", (err) => console.error("[worker] order worker error", err.message));
   healthWorker.on("ready", () => console.log("[worker] health queue ready"));
+  healthWorker.on("error", (err) => console.error("[worker] health worker error", err.message));
 
-  console.log(`[worker] started (concurrency=${config.concurrency})`);
+  await recoverOrphanedOrders().catch((err) => console.error("[worker] recovery failed", err));
+
+  console.log(
+    `[worker] started (orders in parallel=${config.concurrency}, accounts per order=${config.accountsPerOrder})`,
+  );
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[worker] ${signal} received — finishing current work`);
+    const force = setTimeout(() => process.exit(1), 30_000);
+    force.unref();
+    try {
+      // Jobs interrupted here are picked up again by recoverOrphanedOrders on next boot
+      await Promise.allSettled([orderWorker.close(), healthWorker.close()]);
+      await ordersQueue.close().catch(() => undefined);
+      await redis.quit().catch(() => undefined);
+      await prisma.$disconnect();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
 }
 
 main().catch((err) => {

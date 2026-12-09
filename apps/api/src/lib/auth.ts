@@ -34,7 +34,9 @@ export function validateInitData(initData: string, botToken: string): TelegramWe
   const secretKey = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
   const calculated = crypto.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
 
-  if (calculated !== hash) return null;
+  const a = Buffer.from(calculated, "hex");
+  const b = Buffer.from(hash, "hex");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
 
   const authDate = Number(params.get("auth_date") || 0);
   const maxAge = 60 * 60 * 24; // 24h

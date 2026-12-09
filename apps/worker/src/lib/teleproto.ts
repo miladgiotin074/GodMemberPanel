@@ -25,7 +25,7 @@ export async function createMtClient(sessionString: string) {
   if (settings.proxyPassword) proxy.password = settings.proxyPassword;
 
   return new TelegramClient(new StringSession(sessionString), settings.apiId, settings.apiHash, {
-    connectionRetries: 5,
+    connectionRetries: 2,
     floodSleepThreshold: settings.floodSleepThresholdSec,
     proxy,
   });

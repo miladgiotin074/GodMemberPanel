@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { invalidate, useApi } from "@/hooks/useApi";
 import {
   Badge,
   Button,
@@ -9,65 +10,87 @@ import {
   Dialog,
   Empty,
   faNum,
+  Field,
   FilterChips,
   Input,
-  Label,
   ListSkeleton,
   Notice,
   SectionTitle,
+  Segmented,
   Sheet,
+  SheetAction,
   statusLabel,
   TextArea,
 } from "@/components/Shell";
-
-function avatarLetter(account: { label: string | null; username: string | null; phone: string | null }) {
-  const source = (account.label || account.username || account.phone || "A").replace(/^\+/, "");
-  return source.trim().slice(0, 1) || "A";
-}
-
-function accountMeta(account: { label: string | null; username: string | null; phone: string | null }) {
-  const title = account.label || account.phone || account.username || "";
-  return [account.phone && account.phone !== title ? account.phone : null, account.username && account.username !== title ? `@${account.username}` : null]
-    .filter(Boolean)
-    .join(" ");
-}
+import { toast } from "@/components/Toast";
+import { relativeTime } from "@/lib/format";
 
 type Account = {
   id: string;
   phone: string | null;
   label: string | null;
   username: string | null;
+  telegramUserId: string | null;
   status: string;
   statusReason: string | null;
+  floodWaitUntil: string | null;
+  coolingUntil: string | null;
   invitesToday: number;
   invitesHour: number;
+  lastUsedAt: string | null;
   lastHealthAt: string | null;
   successCount: number;
   failCount: number;
+  createdAt: string;
 };
 
+type AccountsResponse = { accounts: Account[]; stats: Record<string, number> };
+
+const STATUS_ORDER = ["ACTIVE", "FLOOD_WAIT", "COOLING", "DISABLED", "DEAD_SESSION", "BANNED"];
+
+function title(a: Account) {
+  return a.label || a.phone || (a.username ? `@${a.username}` : a.id.slice(0, 8));
+}
+
+function meta(a: Account) {
+  const t = title(a);
+  return [a.phone && a.phone !== t ? a.phone : null, a.username && `@${a.username}` !== t ? `@${a.username}` : null]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function restUntil(a: Account) {
+  const now = Date.now();
+  const until = [a.floodWaitUntil, a.coolingUntil]
+    .filter(Boolean)
+    .map((d) => new Date(d as string).getTime())
+    .filter((t) => t > now);
+  return until.length ? new Date(Math.max(...until)) : null;
+}
+
 export default function AccountsPage() {
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [stats, setStats] = useState<Record<string, number>>({});
-  const [importText, setImportText] = useState("");
-  const [phone, setPhone] = useState("");
-  const [session, setSession] = useState("");
+  const [tab, setTab] = useState<"list" | "add">("list");
+  const [status, setStatus] = useState("all");
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
-  const [status, setStatus] = useState("all");
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
   const [booted, setBooted] = useState(false);
-  const [tab, setTab] = useState<"list" | "add">("list");
-  const [tick, setTick] = useState(0);
   const [sheet, setSheet] = useState<Account | null>(null);
+  const [labelDraft, setLabelDraft] = useState("");
   const [pendingDelete, setPendingDelete] = useState<Account | null>(null);
+  const [askCleanup, setAskCleanup] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  // add form
+  const [phone, setPhone] = useState("");
+  const [session, setSession] = useState("");
+  const [importText, setImportText] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const fromUrl = new URLSearchParams(window.location.search).get("status");
+    const q = new URLSearchParams(window.location.search);
+    const fromUrl = q.get("status");
     if (fromUrl) setStatus(fromUrl);
+    if (q.get("tab") === "add") setTab("add");
     setBooted(true);
   }, []);
 
@@ -76,180 +99,151 @@ export default function AccountsPage() {
     return () => clearTimeout(timer);
   }, [query]);
 
-  useEffect(() => {
-    if (!booted) return;
-    let cancel = false;
-    const params = new URLSearchParams();
-    if (status !== "all") params.set("status", status);
-    if (search) params.set("search", search);
-    const qs = params.toString();
-    api<{ accounts: Account[]; stats: Record<string, number> }>(`/api/accounts${qs ? `?${qs}` : ""}`)
-      .then((res) => {
-        if (cancel) return;
-        setAccounts(res.accounts);
-        setStats(res.stats);
-        setError(null);
-      })
-      .catch((e) => {
-        if (!cancel) setError(e instanceof Error ? e.message : "error");
-      })
-      .finally(() => {
-        if (!cancel) setLoading(false);
-      });
-    return () => {
-      cancel = true;
-    };
-  }, [booted, status, search, tick]);
+  const params = new URLSearchParams();
+  if (status !== "all") params.set("status", status);
+  if (search) params.set("search", search);
+  const qs = params.toString();
+  const { data, error, loading, reload } = useApi<AccountsResponse>(booted ? `/api/accounts${qs ? `?${qs}` : ""}` : null, {
+    refreshMs: 30_000,
+  });
+  const accounts = data?.accounts || [];
+  const stats = data?.stats || {};
+  const total = Object.values(stats).reduce((a, b) => a + b, 0);
+  const deadCount = (stats.DEAD_SESSION || 0) + (stats.BANNED || 0);
 
-  function reload() {
-    setTick((n) => n + 1);
+  const chips = useMemo(() => {
+    const list = [
+      { id: "all", label: "همه", count: total },
+      ...STATUS_ORDER.filter((key) => stats[key]).map((key) => ({ id: key, label: statusLabel[key] || key, count: stats[key] })),
+    ];
+    if (status !== "all" && !list.some((c) => c.id === status)) list.push({ id: status, label: statusLabel[status] || status, count: 0 });
+    return list;
+  }, [stats, status, total]);
+
+  function refreshAll() {
+    invalidate("/api/accounts");
+    invalidate("/api/dashboard");
+    void reload();
+  }
+
+  async function run<T>(key: string, fn: () => Promise<T>, ok?: (r: T) => string) {
+    setBusy(key);
+    try {
+      const r = await fn();
+      if (ok) toast(ok(r));
+      refreshAll();
+      return r;
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "انجام نشد", "danger");
+      return null;
+    } finally {
+      setBusy(null);
+    }
   }
 
   async function addOne() {
-    setBusy(true);
-    setError(null);
-    try {
-      await api("/api/accounts", {
-        method: "POST",
-        body: JSON.stringify({ phone: phone || undefined, sessionString: session }),
-      });
+    const r = await run(
+      "add",
+      () =>
+        api<{ imported: number }>("/api/accounts", {
+          method: "POST",
+          body: { phone: phone.trim() || undefined, sessionString: session.trim() },
+        }),
+      () => "اکانت اضافه شد؛ بررسی اتصال در پس‌زمینه شروع شد",
+    );
+    if (r) {
       setPhone("");
       setSession("");
-      setMessage("اکانت اضافه شد و بررسی اتصال شروع شد");
       setTab("list");
-      reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "error");
-    } finally {
-      setBusy(false);
     }
   }
 
   async function bulkImport() {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api<{ imported: number }>("/api/accounts/import-text", {
-        method: "POST",
-        body: JSON.stringify({ text: importText }),
-      });
+    const r = await run(
+      "import",
+      () => api<{ imported: number; duplicates: number }>("/api/accounts/import-text", { method: "POST", body: { text: importText } }),
+      (res) =>
+        `${faNum(res.imported)} اکانت اضافه شد${res.duplicates ? ` · ${faNum(res.duplicates)} تکراری رد شد` : ""}`,
+    );
+    if (r) {
       setImportText("");
-      setMessage(`${faNum(res.imported)} اکانت ایمپورت شد`);
       setTab("list");
-      reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "error");
-    } finally {
-      setBusy(false);
     }
+  }
+
+  async function onFile(file: File | undefined) {
+    if (!file) return;
+    const text = await file.text();
+    setImportText((t) => (t ? `${t.trimEnd()}\n${text}` : text));
+    if (fileRef.current) fileRef.current.value = "";
   }
 
   async function health(account: Account) {
-    setBusy(true);
-    setError(null);
+    setBusy("health");
     try {
-      await api(`/api/accounts/${account.id}/health`, { method: "POST" });
-      setMessage("اتصال این اکانت سالم است");
+      await api(`/api/accounts/${account.id}/health`, { method: "POST", timeoutMs: 60_000 });
+      toast("اتصال این اکانت سالم است ✅");
       setSheet(null);
-      reload();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "تست اتصال ناموفق بود");
-      setSheet(null);
-      reload();
+      toast(e instanceof Error ? e.message : "تست اتصال ناموفق بود", "danger");
     } finally {
-      setBusy(false);
+      setBusy(null);
+      refreshAll();
     }
   }
 
-  async function toggleDisable(account: Account) {
-    setBusy(true);
-    setError(null);
-    try {
-      await api(`/api/accounts/${account.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: account.status === "DISABLED" ? "ACTIVE" : "DISABLED" }),
-      });
-      setMessage(account.status === "DISABLED" ? "اکانت فعال شد" : "اکانت خاموش شد");
-      setSheet(null);
-      reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "error");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function remove(id: string) {
-    setBusy(true);
-    try {
-      await api(`/api/accounts/${id}`, { method: "DELETE" });
-      setMessage("اکانت حذف شد");
-      setPendingDelete(null);
-      setSheet(null);
-      reload();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "error");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const chips = [
-    { id: "all", label: "همه" },
-    ...Object.entries(stats).map(([key, count]) => ({
-      id: key,
-      label: `${statusLabel[key] || key} ${faNum(count)}`,
-    })),
-  ];
-  if (status !== "all" && !chips.some((chip) => chip.id === status)) {
-    chips.push({ id: status, label: statusLabel[status] || status });
-  }
+  const importLines = importText.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#")).length;
 
   return (
     <div className="space-y-3 pt-3">
-      <div className="grid grid-cols-2 rounded-full bg-[var(--surface)] p-1">
-        {(["list", "add"] as const).map((key) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => setTab(key)}
-            className={`press h-10 rounded-full text-sm font-medium ${
-              tab === key ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--muted)]"
-            }`}
-          >
-            {key === "list" ? "لیست" : "افزودن"}
-          </button>
-        ))}
-      </div>
-
-      {(message || error) && <Notice tone={error ? "danger" : "ok"}>{error || message}</Notice>}
+      <Segmented
+        value={tab}
+        onChange={setTab}
+        options={[
+          { id: "list", label: `لیست${total ? ` (${faNum(total)})` : ""}` },
+          { id: "add", label: "افزودن" },
+        ]}
+      />
 
       {tab === "add" && (
         <>
-          <Card className="space-y-3 p-4">
-            <div>
-              <Label>شماره</Label>
-              <Input value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" placeholder="+98912..." inputMode="tel" />
-            </div>
-            <div>
-              <Label>Session string</Label>
-              <Input
+          <Card className="space-y-4 p-4">
+            <div className="text-sm font-semibold">افزودن یک اکانت</div>
+            <Field label="Session string" htmlFor="session" hint="سشن teleproto / GramJS (StringSession)">
+              <TextArea
+                id="session"
+                rows={3}
                 value={session}
                 onChange={(e) => setSession(e.target.value)}
                 dir="ltr"
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
+                className="font-mono text-[12px]"
               />
-            </div>
-            <Button disabled={busy || session.trim().length < 10} className="w-full" onClick={() => void addOne()}>
+            </Field>
+            <Field label="شماره (اختیاری)" htmlFor="phone" hint="بعد از اولین اتصال خودکار پر می‌شود">
+              <Input id="phone" value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" placeholder="+98912..." inputMode="tel" />
+            </Field>
+            <Button disabled={session.trim().length < 10} loading={busy === "add"} className="w-full" onClick={() => void addOne()}>
               افزودن اکانت
             </Button>
           </Card>
           <Card className="space-y-3 p-4">
-            <Label>ایمپورت چندخطی</Label>
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-sm font-semibold">ایمپورت گروهی</div>
+              <button
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                className="press rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium"
+              >
+                از فایل
+              </button>
+              <input ref={fileRef} type="file" accept=".txt,.csv,text/plain" hidden onChange={(e) => void onFile(e.target.files?.[0])} />
+            </div>
             <p className="text-[12px] leading-5 text-[var(--muted)]">
-              هر خط یکی از این شکل‌ها: سشن، یا شماره|سشن، یا نام|شماره|سشن
+              هر خط یکی از این شکل‌ها: <span dir="ltr">session</span> یا <span dir="ltr">phone|session</span> یا{" "}
+              <span dir="ltr">name|phone|session</span>. سشن‌های تکراری خودکار رد می‌شوند.
             </p>
             <TextArea
               rows={6}
@@ -260,9 +254,10 @@ export default function AccountsPage() {
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
+              className="font-mono text-[12px]"
             />
-            <Button disabled={busy || !importText.trim()} className="w-full" onClick={() => void bulkImport()}>
-              ایمپورت
+            <Button disabled={!importLines} loading={busy === "import"} className="w-full" onClick={() => void bulkImport()}>
+              {importLines ? `ایمپورت ${faNum(importLines)} خط` : "ایمپورت"}
             </Button>
           </Card>
         </>
@@ -270,53 +265,104 @@ export default function AccountsPage() {
 
       {tab === "list" && (
         <>
-          <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="جستجو نام، شماره یا یوزرنیم" />
+          <Input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="جستجو نام، شماره یا یوزرنیم"
+            enterKeyHint="search"
+          />
           <FilterChips value={status} onChange={setStatus} options={chips} />
-          {loading && <ListSkeleton rows={5} />}
-          {!loading && !accounts.length && (
+
+          {total > 0 && (
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={busy === "health-all"}
+                onClick={() =>
+                  void run(
+                    "health-all",
+                    () => api<{ queued: number }>("/api/accounts/health-all", { method: "POST", body: {} }),
+                    (r) => `بررسی ${faNum(r.queued)} اکانت در پس‌زمینه شروع شد`,
+                  )
+                }
+              >
+                بررسی همه
+              </Button>
+              {deadCount > 0 && (
+                <Button size="sm" variant="danger" onClick={() => setAskCleanup(true)}>
+                  حذف {faNum(deadCount)} اکانت مرده/بن
+                </Button>
+              )}
+            </div>
+          )}
+
+          {error && !data && (
+            <Notice tone="danger" action={<button onClick={() => void reload()} className="text-[12px] font-semibold underline">تلاش مجدد</button>}>
+              {error}
+            </Notice>
+          )}
+          {(loading || !booted) && !data && <ListSkeleton rows={5} />}
+          {data && !accounts.length && (
             <Empty
               title={search || status !== "all" ? "نتیجه‌ای نیست" : "اکانتی نیست"}
-              hint={search || status !== "all" ? "عبارت یا فیلتر را عوض کنید" : "از تب افزودن سشن را وارد کنید"}
+              hint={search || status !== "all" ? "عبارت یا فیلتر را عوض کنید." : "از تب «افزودن» سشن‌ها را وارد کنید."}
+              action={
+                !search && status === "all" ? (
+                  <Button size="sm" onClick={() => setTab("add")}>
+                    افزودن اکانت
+                  </Button>
+                ) : undefined
+              }
             />
           )}
-          {!loading && !!accounts.length && (
+          {!!accounts.length && (
             <div>
               <SectionTitle>{faNum(accounts.length)} اکانت</SectionTitle>
               <Card>
-                {accounts.map((account, i) => (
-                  <button
-                    key={account.id}
-                    type="button"
-                    onClick={() => setSheet(account)}
-                    className={`press flex w-full items-start justify-between gap-3 px-4 py-3 text-right ${
-                      i > 0 ? "border-t border-[var(--line)]" : ""
-                    }`}
-                  >
-                    <div className="flex min-w-0 gap-3">
+                {accounts.map((account, i) => {
+                  const rest = restUntil(account);
+                  return (
+                    <button
+                      key={account.id}
+                      type="button"
+                      onClick={() => {
+                        setSheet(account);
+                        setLabelDraft(account.label || "");
+                      }}
+                      className={`press flex w-full items-start justify-between gap-3 px-4 py-3 text-right ${
+                        i > 0 ? "border-t border-[var(--line)]" : ""
+                      }`}
+                    >
+                      <div className="flex min-w-0 gap-3">
                         <div className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-[var(--accent-dim)] text-sm font-semibold text-[var(--accent)]">
-                          {avatarLetter(account)}
+                          {(title(account).replace(/^[+@]/, "").trim()[0] || "A").toUpperCase()}
                         </div>
                         <div className="min-w-0">
-                          <div className="truncate font-medium">
-                            {account.label || account.phone || (account.username ? `@${account.username}` : account.id.slice(0, 8))}
+                          <div className="truncate font-medium" dir="auto">
+                            {title(account)}
                           </div>
-                          {!!accountMeta(account) && (
+                          {!!meta(account) && (
                             <div className="truncate text-[12px] text-[var(--muted)]" dir="ltr">
-                              {accountMeta(account)}
+                              {meta(account)}
                             </div>
                           )}
-                        <div className="mt-1 text-[11px] text-[var(--muted)]">
-                          امروز {faNum(account.invitesToday)} · ساعت {faNum(account.invitesHour)} · موفق{" "}
-                          {faNum(account.successCount)}
+                          <div className="mt-1 text-[11px] text-[var(--muted)]">
+                            امروز {faNum(account.invitesToday)} · این ساعت {faNum(account.invitesHour)} · کل موفق {faNum(account.successCount)}
+                          </div>
+                          {rest && <div className="mt-1 text-[11px] text-[var(--warn)]">استراحت تا {relativeTime(rest)}</div>}
+                          {!rest && account.statusReason && account.status !== "ACTIVE" && (
+                            <div className="mt-1 line-clamp-2 text-[11px] text-[var(--warn)]" dir="auto">
+                              {account.statusReason}
+                            </div>
+                          )}
                         </div>
-                        {account.statusReason && (
-                          <div className="mt-1 line-clamp-2 text-[11px] text-[var(--warn)]">{account.statusReason}</div>
-                        )}
                       </div>
-                    </div>
-                    <Badge tone={account.status}>{account.status}</Badge>
-                  </button>
-                ))}
+                      <Badge tone={account.status}>{account.status}</Badge>
+                    </button>
+                  );
+                })}
               </Card>
             </div>
           )}
@@ -325,38 +371,92 @@ export default function AccountsPage() {
 
       <Sheet
         open={!!sheet}
-        title={sheet?.label || sheet?.phone || sheet?.username || "اکانت"}
+        title={sheet ? title(sheet) : ""}
+        subtitle={
+          sheet
+            ? [
+                statusLabel[sheet.status] || sheet.status,
+                sheet.lastHealthAt ? `آخرین بررسی ${relativeTime(sheet.lastHealthAt)}` : "هنوز بررسی نشده",
+                sheet.lastUsedAt ? `آخرین استفاده ${relativeTime(sheet.lastUsedAt)}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : undefined
+        }
         onClose={() => setSheet(null)}
       >
         {sheet && (
-          <div className="overflow-hidden rounded-2xl bg-[var(--surface)]">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void health(sheet)}
-              className="press h-12 w-full px-4 text-right text-sm disabled:opacity-50"
-            >
-              تست اتصال
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void toggleDisable(sheet)}
-              className="press h-12 w-full border-t border-[var(--line)] px-4 text-right text-sm disabled:opacity-50"
-            >
-              {sheet.status === "DISABLED" ? "فعال کردن" : "خاموش کردن"}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setPendingDelete(sheet);
-                setSheet(null);
-              }}
-              className="press h-12 w-full border-t border-[var(--line)] px-4 text-right text-sm text-[var(--danger)] disabled:opacity-50"
-            >
-              حذف اکانت
-            </button>
+          <div className="space-y-3">
+            {sheet.statusReason && (
+              <div className="rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[12px] leading-5 text-[var(--warn)]" dir="auto">
+                {sheet.statusReason}
+              </div>
+            )}
+            <div className="flex gap-2">
+              <Input value={labelDraft} onChange={(e) => setLabelDraft(e.target.value)} placeholder="نام دلخواه" maxLength={100} />
+              <Button
+                variant="ghost"
+                className="shrink-0"
+                disabled={labelDraft === (sheet.label || "")}
+                loading={busy === "label"}
+                onClick={() =>
+                  void run(
+                    "label",
+                    () => api(`/api/accounts/${sheet.id}`, { method: "PATCH", body: { label: labelDraft } }),
+                    () => "نام ذخیره شد",
+                  ).then((r) => r && setSheet(null))
+                }
+              >
+                ذخیره
+              </Button>
+            </div>
+            <div className="overflow-hidden rounded-2xl bg-[var(--surface)]">
+              <SheetAction disabled={!!busy} onClick={() => void health(sheet)} hint="اتصال سشن از طریق پروکسی بررسی می‌شود">
+                {busy === "health" ? "در حال بررسی…" : "تست اتصال"}
+              </SheetAction>
+              <SheetAction
+                disabled={!!busy}
+                onClick={() =>
+                  void run(
+                    "toggle",
+                    () =>
+                      api(`/api/accounts/${sheet.id}`, {
+                        method: "PATCH",
+                        body: { status: sheet.status === "DISABLED" ? "ACTIVE" : "DISABLED" },
+                      }),
+                    () => (sheet.status === "DISABLED" ? "اکانت روشن شد" : "اکانت خاموش شد"),
+                  ).then((r) => r && setSheet(null))
+                }
+                hint={sheet.status === "DISABLED" ? undefined : "در سفارش‌ها استفاده نمی‌شود"}
+              >
+                {sheet.status === "DISABLED" ? "روشن کردن" : "خاموش کردن"}
+              </SheetAction>
+              {(sheet.status === "FLOOD_WAIT" || sheet.status === "COOLING") && (
+                <SheetAction
+                  disabled={!!busy}
+                  onClick={() =>
+                    void run(
+                      "reset",
+                      () => api(`/api/accounts/${sheet.id}`, { method: "PATCH", body: { status: "ACTIVE" } }),
+                      () => "استراحت اکانت لغو شد",
+                    ).then((r) => r && setSheet(null))
+                  }
+                  hint="اگر مطمئن هستید محدودیت برداشته شده"
+                >
+                  پایان استراحت
+                </SheetAction>
+              )}
+              <SheetAction
+                danger
+                disabled={!!busy}
+                onClick={() => {
+                  setPendingDelete(sheet);
+                  setSheet(null);
+                }}
+              >
+                حذف اکانت
+              </SheetAction>
+            </div>
           </div>
         )}
       </Sheet>
@@ -364,11 +464,33 @@ export default function AccountsPage() {
       <Dialog
         open={!!pendingDelete}
         title="حذف اکانت؟"
-        text="سشن از استخر پاک می‌شود. سفارش‌های قبلی این اکانت دست‌نخورده می‌مانند."
-        confirmLabel={busy ? "در حال حذف…" : "حذف"}
+        text="سشن از استخر پاک می‌شود و دیگر در سفارش‌ها استفاده نمی‌شود. آمار سفارش‌های قبلی دست‌نخورده می‌ماند."
+        confirmLabel="حذف"
         danger
+        busy={busy === "delete"}
         onClose={() => setPendingDelete(null)}
-        onConfirm={() => pendingDelete && void remove(pendingDelete.id)}
+        onConfirm={() =>
+          pendingDelete &&
+          void run("delete", () => api(`/api/accounts/${pendingDelete.id}`, { method: "DELETE" }), () => "اکانت حذف شد").then(() =>
+            setPendingDelete(null),
+          )
+        }
+      />
+      <Dialog
+        open={askCleanup}
+        title={`حذف ${faNum(deadCount)} اکانت؟`}
+        text="همه اکانت‌های «سشن مرده» و «بن» برای همیشه از استخر حذف می‌شوند."
+        confirmLabel="حذف همه"
+        danger
+        busy={busy === "cleanup"}
+        onClose={() => setAskCleanup(false)}
+        onConfirm={() =>
+          void run(
+            "cleanup",
+            () => api<{ deleted: number }>("/api/accounts/cleanup", { method: "POST", body: {} }),
+            (r) => `${faNum(r.deleted)} اکانت حذف شد`,
+          ).then(() => setAskCleanup(false))
+        }
       />
     </div>
   );

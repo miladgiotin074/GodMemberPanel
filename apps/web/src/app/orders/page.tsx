@@ -1,9 +1,23 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { api } from "@/lib/api";
-import { Badge, Card, Empty, faNum, FilterChips, ListSkeleton, Notice, Progress } from "@/components/Shell";
+import { useApi } from "@/hooks/useApi";
+import {
+  Badge,
+  Button,
+  Card,
+  Empty,
+  faNum,
+  FilterChips,
+  Input,
+  ListSkeleton,
+  Notice,
+  orderProgress,
+  Progress,
+} from "@/components/Shell";
+import { relativeTime } from "@/lib/format";
 
 type Order = {
   id: string;
@@ -15,51 +29,91 @@ type Order = {
   skippedCount: number;
   createdAt: string;
   groupLink: string;
+  groupTitle: string | null;
+  errorMessage: string | null;
+  _count: { accounts: number };
 };
+
+type OrdersResponse = { orders: Order[]; nextCursor: string | null };
 
 const filters = [
   { id: "all", label: "همه" },
   { id: "live", label: "جاری" },
-  { id: "done", label: "تمام" },
-  { id: "bad", label: "مشکل‌دار" },
+  { id: "done", label: "تمام‌شده" },
+  { id: "bad", label: "ناموفق/لغو" },
 ];
 
-function matchFilter(status: string, filter: string) {
-  if (filter === "live") return ["RUNNING", "QUEUED", "PAUSED", "PENDING"].includes(status);
-  if (filter === "done") return status === "COMPLETED";
-  if (filter === "bad") return status === "FAILED" || status === "CANCELLED";
-  return true;
-}
+const LIVE = ["RUNNING", "QUEUED", "PENDING"];
 
 export default function OrdersPage() {
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState("all");
+  const [query, setQuery] = useState("");
+  const [search, setSearch] = useState("");
+  const [extra, setExtra] = useState<Order[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   useEffect(() => {
-    api<{ orders: Order[] }>("/api/orders")
-      .then((d) => setOrders(d.orders))
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
-  }, []);
+    const t = setTimeout(() => setSearch(query.trim()), 300);
+    return () => clearTimeout(t);
+  }, [query]);
 
-  const visible = useMemo(() => orders.filter((order) => matchFilter(order.status, filter)), [orders, filter]);
+  const params = new URLSearchParams({ limit: "30" });
+  if (filter !== "all") params.set("group", filter);
+  if (search) params.set("search", search);
+  const path = `/api/orders?${params}`;
+
+  const { data, error, loading, reload } = useApi<OrdersResponse>(path, {
+    refreshMs: (d) => (d?.orders.some((o) => LIVE.includes(o.status)) ? 4_000 : 30_000),
+  });
+
+  // reset "load more" pages whenever the first page query changes
+  useEffect(() => {
+    setExtra([]);
+    setCursor(null);
+  }, [path]);
+
+  const orders = [...(data?.orders || []), ...extra.filter((e) => !data?.orders.some((o) => o.id === e.id))];
+  const nextCursor = cursor === null ? data?.nextCursor : cursor;
+
+  async function loadMore() {
+    if (!nextCursor) return;
+    setLoadingMore(true);
+    try {
+      const res = await api<OrdersResponse>(`${path}&cursor=${nextCursor}`);
+      setExtra((prev) => [...prev, ...res.orders]);
+      setCursor(res.nextCursor ?? "");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   return (
     <div className="space-y-3 pt-3">
+      <Input
+        type="search"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="جستجو در عنوان یا لینک گروه"
+        enterKeyHint="search"
+      />
       <FilterChips value={filter} onChange={setFilter} options={filters} />
-      {error && <Notice tone="danger">{error}</Notice>}
-      {loading && <ListSkeleton rows={5} />}
-      {!loading && !error && !orders.length && <Empty title="سفارشی ثبت نشده" hint="با دکمه + یک سفارش بسازید" />}
-      {!loading && !error && !!orders.length && !visible.length && (
-        <Empty title="در این وضعیت سفارشی نیست" hint="فیلتر دیگری را انتخاب کنید" />
+      {error && !data && (
+        <Notice tone="danger" action={<button onClick={() => void reload()} className="text-[12px] font-semibold underline">تلاش مجدد</button>}>
+          {error}
+        </Notice>
       )}
-      {!!visible.length && (
+      {loading && !data && <ListSkeleton rows={5} />}
+      {data && !orders.length && (
+        <Empty
+          title={filter === "all" && !search ? "سفارشی ثبت نشده" : "سفارشی با این مشخصات نیست"}
+          hint={filter === "all" && !search ? "با دکمه «سفارش» اولین سفارش را بسازید." : "فیلتر یا عبارت جستجو را عوض کنید."}
+        />
+      )}
+      {!!orders.length && (
         <Card>
-          {visible.map((order, i) => {
-            const done = order.successCount + order.failedCount + order.skippedCount;
-            const pct = order.totalTargets ? Math.round((done / order.totalTargets) * 100) : 0;
+          {orders.map((order, i) => {
+            const p = orderProgress(order);
             return (
               <Link
                 key={order.id}
@@ -68,7 +122,7 @@ export default function OrdersPage() {
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="truncate font-medium">{order.title || "بدون عنوان"}</div>
+                    <div className="truncate font-medium">{order.title || order.groupTitle || "بدون عنوان"}</div>
                     <div className="mt-0.5 truncate text-[12px] text-[var(--muted)]" dir="ltr">
                       {order.groupLink}
                     </div>
@@ -76,19 +130,26 @@ export default function OrdersPage() {
                   <Badge tone={order.status}>{order.status}</Badge>
                 </div>
                 <div className="mt-3">
-                  <Progress value={pct} />
+                  <Progress segments={p.segments} />
                 </div>
-                <div className="mt-2 flex justify-between text-[11px] text-[var(--muted)]">
-                  <span>موفق {faNum(order.successCount)}</span>
-                  <span>خطا {faNum(order.failedCount)}</span>
+                <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
                   <span>
-                    {faNum(done)}/{faNum(order.totalTargets)}
+                    <span className="text-[var(--ok)]">{faNum(order.successCount)} موفق</span>
+                    {order.failedCount > 0 && <span className="text-[var(--danger)]"> · {faNum(order.failedCount)} ناموفق</span>}
+                  </span>
+                  <span className="tabular-nums">
+                    {faNum(p.done)} / {faNum(order.totalTargets)} · {relativeTime(order.createdAt)}
                   </span>
                 </div>
               </Link>
             );
           })}
         </Card>
+      )}
+      {nextCursor && (
+        <Button variant="ghost" className="w-full" loading={loadingMore} onClick={() => void loadMore()}>
+          موارد بیشتر
+        </Button>
       )}
     </div>
   );

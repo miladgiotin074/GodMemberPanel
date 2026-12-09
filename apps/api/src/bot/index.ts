@@ -4,6 +4,7 @@ import { config } from "../config";
 import { findActiveAdmin } from "../lib/auth";
 
 let bot: Bot | null = null;
+let stopping = false;
 let botState: "disabled" | "invalid-token" | "down" | "starting" | "polling" = "down";
 
 export function getBot() {
@@ -13,6 +14,16 @@ export function getBot() {
 export function getBotState() {
   return botState;
 }
+
+const STATUS_FA: Record<string, string> = {
+  PENDING: "در انتظار",
+  QUEUED: "در صف",
+  RUNNING: "در حال اجرا",
+  PAUSED: "متوقف",
+  COMPLETED: "تمام شد",
+  FAILED: "ناموفق",
+  CANCELLED: "لغو شد",
+};
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -55,17 +66,19 @@ function attachHandlers(instance: Bot) {
         return;
       }
 
-      await ctx.reply(
-        `سلام ${admin.displayName || name}\n\n` +
-          `پنل آماده است.\n${config.publicWebUrl}`,
-      );
-
-      const keyboard = new InlineKeyboard().webApp("باز کردن پنل", config.publicWebUrl);
-      try {
-        await ctx.reply("از دکمه زیر مینی‌اپ را باز کنید.", { reply_markup: keyboard });
-      } catch (err) {
-        console.error("[bot] webapp button rejected — domain must be set in BotFather", err);
+      const text = `سلام ${admin.displayName || name} 👋\n\nپنل آماده است. از دکمه زیر باز کنید.`;
+      if (config.publicWebUrl.startsWith("https://")) {
+        try {
+          await ctx.reply(text, {
+            reply_markup: new InlineKeyboard().webApp("باز کردن پنل", config.publicWebUrl),
+          });
+          return;
+        } catch (err) {
+          console.error("[bot] webapp button rejected — domain must be set in BotFather", err);
+        }
       }
+      // Web App buttons need HTTPS; fall back to a plain link
+      await ctx.reply(`${text}\n${config.publicWebUrl}`);
     } catch (err) {
       console.error("[bot] /start error", err);
       try {
@@ -80,17 +93,24 @@ function attachHandlers(instance: Bot) {
     const admin = ctx.from && (await findActiveAdmin(ctx.from.id));
     if (!admin) return ctx.reply("دسترسی ندارید.");
 
-    const [running, queued, activeAccounts] = await Promise.all([
+    const [running, queued, activeAccounts, todaySuccess] = await Promise.all([
       prisma.order.count({ where: { status: "RUNNING" } }),
       prisma.order.count({ where: { status: "QUEUED" } }),
       prisma.account.count({ where: { status: "ACTIVE" } }),
+      prisma.inviteResult.count({
+        where: {
+          status: { in: ["SUCCESS", "ALREADY_MEMBER"] },
+          createdAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) },
+        },
+      }),
     ]);
 
     await ctx.reply(
       `وضعیت سیستم\n\n` +
         `سفارش در حال اجرا: ${running}\n` +
         `در صف: ${queued}\n` +
-        `اکانت فعال: ${activeAccounts}`,
+        `اکانت فعال: ${activeAccounts}\n` +
+        `دعوت موفق امروز: ${todaySuccess}`,
     );
   });
 
@@ -101,7 +121,7 @@ function attachHandlers(instance: Bot) {
     const orders = await prisma.order.findMany({
       orderBy: { createdAt: "desc" },
       take: 10,
-      select: { id: true, title: true, status: true, successCount: true, totalTargets: true },
+      select: { id: true, title: true, groupTitle: true, status: true, successCount: true, totalTargets: true },
     });
 
     if (!orders.length) return ctx.reply("سفارشی وجود ندارد.");
@@ -109,7 +129,7 @@ function attachHandlers(instance: Bot) {
     const text = orders
       .map(
         (o, i) =>
-          `${i + 1}. [${o.status}] ${o.title || o.id.slice(0, 8)} — ${o.successCount}/${o.totalTargets}`,
+          `${i + 1}. [${STATUS_FA[o.status] || o.status}] ${o.title || o.groupTitle || o.id.slice(0, 8)} — ${o.successCount}/${o.totalTargets}`,
       )
       .join("\n");
 
@@ -127,9 +147,18 @@ function attachHandlers(instance: Bot) {
   });
 }
 
+export async function stopBot() {
+  stopping = true;
+  try {
+    await bot?.stop();
+  } catch {
+    /* ignore */
+  }
+}
+
 async function poll(token: string) {
   let delay = 2000;
-  while (true) {
+  while (!stopping) {
     const instance = new Bot(token);
     attachHandlers(instance);
     bot = instance;
@@ -162,6 +191,7 @@ async function poll(token: string) {
     } catch {
       /* ignore */
     }
+    if (stopping) return;
     await sleep(delay);
     delay = Math.min(delay * 2, 30_000);
   }
