@@ -1,3 +1,4 @@
+import fp from "fastify-plugin";
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from "fastify";
 import { findActiveAdmin, validateInitData } from "../lib/auth";
 import { config } from "../config";
@@ -15,7 +16,7 @@ declare module "fastify" {
   }
 }
 
-const authPlugin: FastifyPluginAsync = async (app) => {
+const authPlugin: FastifyPluginAsync = fp(async (app) => {
   app.decorate("authenticate", async (req, reply) => {
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith("Bearer ")) {
@@ -43,6 +44,6 @@ const authPlugin: FastifyPluginAsync = async (app) => {
 
     return reply.code(401).send({ error: "Unauthorized" });
   });
-};
+}, { name: "gmp-auth" });
 
 export default authPlugin;
