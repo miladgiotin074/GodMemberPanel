@@ -161,10 +161,21 @@ export default function AccountsPage() {
   async function bulkImport() {
     const r = await run(
       "import",
-      () => api<{ imported: number; duplicates: number }>("/api/accounts/import-text", { method: "POST", body: { text: importText } }),
+      () =>
+        api<{ imported: number; duplicates: number; invalid: number; errors: Array<{ line: number; reason: string }> }>(
+          "/api/accounts/import-text",
+          { method: "POST", body: { text: importText } },
+        ),
       (res) =>
-        `${faNum(res.imported)} اکانت اضافه شد${res.duplicates ? ` · ${faNum(res.duplicates)} تکراری رد شد` : ""}`,
+        [
+          `${faNum(res.imported)} اکانت اضافه شد`,
+          res.duplicates ? `${faNum(res.duplicates)} تکراری` : "",
+          res.invalid ? `${faNum(res.invalid)} نامعتبر (خط ${res.errors.map((e) => faNum(e.line)).slice(0, 5).join("، ")})` : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
     );
+    if (r && r.invalid && !r.imported) return;
     if (r) {
       setImportText("");
       setTab("list");
@@ -239,11 +250,13 @@ export default function AccountsPage() {
               >
                 از فایل
               </button>
-              <input ref={fileRef} type="file" accept=".txt,.csv,text/plain" hidden onChange={(e) => void onFile(e.target.files?.[0])} />
+              <input ref={fileRef} type="file" accept=".txt,.csv,.json,text/plain,application/json" hidden onChange={(e) => void onFile(e.target.files?.[0])} />
             </div>
             <p className="text-[12px] leading-5 text-[var(--muted)]">
               هر خط یکی از این شکل‌ها: <span dir="ltr">session</span> یا <span dir="ltr">phone|session</span> یا{" "}
-              <span dir="ltr">name|phone|session</span>. سشن‌های تکراری خودکار رد می‌شوند.
+              <span dir="ltr">name|phone|session</span> یا یک JSON در هر خط (با <span dir="ltr">app_id</span>،{" "}
+              <span dir="ltr">app_hash</span>، <span dir="ltr">device</span>…). سشن GramJS، Telethon و Pyrogram پذیرفته
+              می‌شود؛ سشن‌های تکراری و نامعتبر خودکار رد می‌شوند.
             </p>
             <TextArea
               rows={6}

@@ -1,64 +1,48 @@
-import { TelegramClient } from "teleproto";
-import { StringSession } from "teleproto/sessions";
+import { randomUUID } from "node:crypto";
+import { LOCK_KEYS, LOCK_TTL } from "@gmp/shared";
+import {
+  closeMtClient,
+  connectAccount,
+  createMtClient,
+  type MtAccount,
+  type TelegramClient,
+} from "@gmp/shared/mtproto";
+import type { Api } from "@gmp/shared/mtproto";
 import { getSettings } from "./settings";
+import { redis } from "./redis";
 
-export async function createMtClient(sessionString: string) {
-  const settings = await getSettings();
-  if (!settings.apiId || !settings.apiHash) {
-    throw new Error("Telegram api_id / api_hash is not configured in settings");
+const RELEASE_LUA = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`;
+
+/**
+ * Run fn while holding the same per-account lock the worker uses, so a health
+ * check never shares a session with a running order (two live connections on
+ * one auth key can get the session revoked with AUTH_KEY_DUPLICATED).
+ * Returns null when the account is busy.
+ */
+export async function withAccountLock<T>(accountId: string, fn: () => Promise<T>): Promise<T | null> {
+  const key = LOCK_KEYS.account(accountId);
+  const token = randomUUID();
+  const ok = await redis.set(key, token, "EX", LOCK_TTL.accountSec, "NX");
+  if (!ok) return null;
+  try {
+    return await fn();
+  } finally {
+    await redis.eval(RELEASE_LUA, 1, key, token).catch(() => undefined);
   }
-
-  const proxy: {
-    ip: string;
-    port: number;
-    socksType: 5;
-    username?: string;
-    password?: string;
-    timeout: number;
-  } = {
-    ip: settings.proxyHost,
-    port: settings.proxyPort,
-    socksType: 5,
-    timeout: 15,
-  };
-
-  if (settings.proxyUsername) proxy.username = settings.proxyUsername;
-  if (settings.proxyPassword) proxy.password = settings.proxyPassword;
-
-  return new TelegramClient(new StringSession(sessionString), settings.apiId, settings.apiHash, {
-    connectionRetries: 2,
-    floodSleepThreshold: settings.floodSleepThresholdSec,
-    proxy,
-  });
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([
-    p,
-    new Promise<T>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
-}
-
+/** Connect, verify the login, run fn, always destroy the client. */
 export async function withMtClient<T>(
-  sessionString: string,
-  fn: (client: TelegramClient) => Promise<T>,
+  account: MtAccount,
+  fn: (client: TelegramClient, me: Api.User) => Promise<T>,
   timeoutMs = 45_000,
 ): Promise<T> {
-  const client = await createMtClient(sessionString);
+  const settings = await getSettings();
+  const client = createMtClient(account, settings);
   try {
-    await withTimeout(client.connect(), timeoutMs, "Telegram connection");
-    if (!(await withTimeout(client.isUserAuthorized(), timeoutMs, "Authorization check"))) {
-      throw Object.assign(new Error("Session is not authorized"), { errorMessage: "SESSION_DEAD" });
-    }
-    return await withTimeout(fn(client), timeoutMs, "Telegram request");
+    const me = await connectAccount(client, timeoutMs);
+    return await fn(client, me);
   } finally {
-    try {
-      await client.disconnect();
-    } catch {
-      /* ignore */
-    }
+    await closeMtClient(client);
   }
 }

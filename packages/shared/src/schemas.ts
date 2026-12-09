@@ -35,8 +35,16 @@ export const updateSettingsSchema = proxySettingsSchema
 
 export const importAccountSchema = z.object({
   phone: z.string().trim().min(5).max(32).optional(),
-  sessionString: z.string().trim().min(10),
+  sessionString: z.string().trim().min(10).max(4000),
   label: z.string().trim().max(100).optional(),
+  /** Optional client identity the session was created with */
+  apiId: z.coerce.number().int().positive().optional(),
+  apiHash: z.string().trim().regex(/^[a-f0-9]{32}$/i, "api_hash must be 32 hex characters").optional(),
+  deviceModel: z.string().trim().max(100).optional(),
+  systemVersion: z.string().trim().max(100).optional(),
+  appVersion: z.string().trim().max(100).optional(),
+  langCode: z.string().trim().max(10).optional(),
+  systemLangCode: z.string().trim().max(10).optional(),
 });
 
 export const bulkImportAccountsSchema = z.object({

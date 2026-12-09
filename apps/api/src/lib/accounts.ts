@@ -1,71 +1,64 @@
-import { prisma, type AccountStatus } from "@gmp/db";
-import { accountFailureStatus, isTransientError, tgError } from "@gmp/shared";
-import { withMtClient } from "./teleproto";
+import { prisma } from "@gmp/db";
+import { accountFailureStatus, isTransientError, statusAfterHealthyCheck, TG_ERROR_FA, tgError } from "@gmp/shared";
+import { getFreezeInfo, phoneOf } from "@gmp/shared/mtproto";
+import { withAccountLock, withMtClient } from "./teleproto";
 import { getSettings } from "./settings";
 
 /**
  * Connect with the session and refresh the account profile.
- * - Dead / banned sessions are marked as such.
+ * - 401-family errors → DEAD_SESSION, ban / freeze → BANNED.
  * - Network / proxy problems leave the status untouched (the account is fine,
- *   the connection is not) — previously they disabled every account.
+ *   the connection is not).
  * - A still-running flood wait / cooldown and a manual DISABLED are kept.
+ * - Skipped while the account is busy in an order (one connection per session).
  */
 export async function healthCheckAccount(accountId: string) {
   const account = await prisma.account.findUnique({ where: { id: accountId } });
   if (!account) throw Object.assign(new Error("Not found"), { statusCode: 404 });
 
   const now = new Date();
-  try {
-    const me = await withMtClient(account.sessionString, async (client) => client.getMe());
-    const anyMe = me as { id?: unknown; username?: string; phone?: string };
-
-    let status: AccountStatus = "ACTIVE";
-    let statusReason: string | null = null;
-    if (account.status === "DISABLED") {
-      status = "DISABLED";
-      statusReason = account.statusReason;
-    } else if (account.floodWaitUntil && account.floodWaitUntil > now) {
-      status = "FLOOD_WAIT";
-      statusReason = account.statusReason;
-    } else if (account.coolingUntil && account.coolingUntil > now) {
-      status = "COOLING";
-      statusReason = account.statusReason;
-    }
-
-    await prisma.account.update({
-      where: { id: accountId },
-      data: {
-        status,
-        statusReason,
-        telegramUserId: anyMe.id != null ? String(anyMe.id) : account.telegramUserId,
-        username: anyMe.username ?? account.username,
-        phone: anyMe.phone ? (anyMe.phone.startsWith("+") ? anyMe.phone : `+${anyMe.phone}`) : account.phone,
-        lastHealthAt: now,
-      },
-    });
-    return { ok: true as const, status };
-  } catch (err) {
-    const info = tgError(err);
-    const failure = accountFailureStatus(info);
-    if (failure) {
+  const result = await withAccountLock(accountId, async () => {
+    try {
+      const { me, freeze } = await withMtClient(account, async (client, me) => ({ me, freeze: await getFreezeInfo(client) }));
+      const kept = freeze.frozen
+        ? {
+            status: "BANNED" as const,
+            statusReason: `ACCOUNT_FROZEN: اکانت فریز شده${freeze.until ? ` تا ${freeze.until.toISOString().slice(0, 10)}` : ""}`,
+          }
+        : statusAfterHealthyCheck(account, now);
       await prisma.account.update({
         where: { id: accountId },
-        data: { status: failure, statusReason: `${info.code}: ${info.message}`.slice(0, 500), lastHealthAt: now },
+        data: {
+          ...kept,
+          telegramUserId: me.id != null ? String(me.id) : account.telegramUserId,
+          username: me.username ?? account.username,
+          phone: phoneOf(me) ?? account.phone,
+          lastHealthAt: now,
+        },
       });
-      return { ok: false as const, error: info.message, code: info.code, status: failure };
+      if (freeze.frozen) return { ok: false as const, error: "Account is frozen by Telegram", code: "ACCOUNT_FROZEN", status: kept.status };
+      return { ok: true as const, status: kept.status };
+    } catch (err) {
+      const info = tgError(err);
+      const failure = accountFailureStatus(info);
+      const reason = `${info.code}: ${TG_ERROR_FA[info.code] ?? info.message}`.slice(0, 500);
+      await prisma.account.update({
+        where: { id: accountId },
+        data: { ...(failure ? { status: failure } : {}), statusReason: reason, lastHealthAt: now },
+      });
+      return {
+        ok: false as const,
+        error: failure ? info.message : isTransientError(info) ? `Connection failed (proxy?): ${info.message}` : info.message,
+        code: info.code,
+        status: failure ?? account.status,
+      };
     }
+  });
 
-    await prisma.account.update({
-      where: { id: accountId },
-      data: { statusReason: `${info.code}: ${info.message}`.slice(0, 500), lastHealthAt: now },
-    });
-    return {
-      ok: false as const,
-      error: isTransientError(info) ? `Connection failed (proxy?): ${info.message}` : info.message,
-      code: info.code,
-      status: account.status,
-    };
+  if (!result) {
+    return { ok: false as const, error: "Account is busy in a running order", code: "BUSY", status: account.status };
   }
+  return result;
 }
 
 /** Accounts that can be used right now (status + cooldowns + remaining quota). */

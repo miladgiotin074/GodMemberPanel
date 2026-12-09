@@ -10,7 +10,16 @@ function windowStarts(now = new Date()) {
 }
 
 /** Reasons that only last a while — the account may be used again later */
-export const TEMPORARY_REASONS = new Set(["FLOOD_WAIT", "COOLING", "HOUR_LIMIT", "DAY_LIMIT", "LOCKED", "BUSY", "NETWORK"]);
+export const TEMPORARY_REASONS = new Set([
+  "FLOOD_WAIT",
+  "COOLING",
+  "HOUR_LIMIT",
+  "DAY_LIMIT",
+  "LOCKED",
+  "BUSY",
+  "NETWORK",
+  "CONTACT_LIMIT",
+]);
 
 export async function canAccountInvite(accountId: string): Promise<{
   ok: boolean;
@@ -108,6 +117,16 @@ export async function applyPeerFlood(accountId: string) {
       coolingUntil: until,
       statusReason: "PEER_FLOOD (spam-limited)",
     },
+  });
+  return until;
+}
+
+/** Rest an account for a fixed time without the flood multiplier (e.g. contact import limit). */
+export async function applyRest(accountId: string, seconds: number, reason: string) {
+  const until = new Date(Date.now() + seconds * 1000);
+  await prisma.account.update({
+    where: { id: accountId },
+    data: { status: "FLOOD_WAIT", floodWaitUntil: until, statusReason: reason.slice(0, 500) },
   });
   return until;
 }

@@ -142,6 +142,18 @@ const knownErrors: Record<string, string> = {
   "Already exists": "این مورد از قبل وجود دارد",
   "Internal server error": "خطای داخلی سرور",
   "Invalid JSON body": "درخواست نامعتبر",
+  "Account is busy in a running order": "این اکانت الان در یک سفارش در حال کار است؛ بعداً دوباره بررسی کنید",
+  "Account is frozen by Telegram": "این اکانت توسط تلگرام فریز شده است",
+  "Invalid session string": "سشن معتبر نیست",
+  "Session string is too short": "سشن کامل نیست (کوتاه است)",
+  "Session string contains invalid characters": "سشن کاراکتر نامعتبر دارد",
+  "Not a recognised session string": "قالب سشن شناخته نشد (GramJS، Telethon یا Pyrogram)",
+  "Unrecognised session layout": "قالب سشن شناخته نشد",
+  "Auth key is empty": "کلید سشن خالی است",
+  "Auth key has the wrong length": "کلید سشن ناقص است",
+  "Test-server sessions cannot be used": "سشن سرور آزمایشی قابل استفاده نیست",
+  "Bot sessions cannot invite users": "سشن ربات قابل استفاده نیست",
+  "api_hash must be 32 hex characters": "api_hash باید ۳۲ کاراکتر هگز باشد",
 };
 
 const fieldNames: Record<string, string> = {
@@ -160,6 +172,9 @@ const fieldNames: Record<string, string> = {
 
 function translate(message: string) {
   if (knownErrors[message]) return knownErrors[message];
+  const rows = message.match(/^No valid rows \(line (\d+): (.+)\)$/);
+  if (rows) return `ردیف معتبری پیدا نشد (خط ${rows[1]}: ${knownErrors[rows[2]] ?? rows[2]})`;
+  if (message.startsWith("Connection failed (proxy?)")) return "اتصال به تلگرام برقرار نشد — پروکسی را بررسی کنید";
   const m = message.match(/^Cannot (\w+) from (\w+)$/);
   if (m) return `این کار در وضعیت فعلی سفارش (${m[2]}) ممکن نیست`;
   return message || "خطا در ارتباط با سرور";

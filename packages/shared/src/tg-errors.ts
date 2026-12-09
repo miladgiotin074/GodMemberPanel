@@ -27,11 +27,21 @@ export function tgError(err: unknown): TgErrorInfo {
   let seconds = typeof anyErr.seconds === "number" && Number.isFinite(anyErr.seconds) ? anyErr.seconds : undefined;
   const rpc = typeof anyErr.code === "number" ? anyErr.code : undefined;
   const ctor = anyErr.constructor?.name || "";
+  const name = typeof (anyErr as { name?: unknown }).name === "string" ? (anyErr as { name: string }).name : "";
+
+  // invoke({ timeout }) aborts with a TimeoutError; our own withTimeout() says "... timed out".
+  if (!code && (name === "TimeoutError" || name === "AbortError" || /\btimed out\b/i.test(message))) {
+    code = "TIMEOUT";
+  }
 
   // FloodWaitError extends FloodError whose errorMessage is the generic "FLOOD".
   if (ctor === "FloodWaitError" || ctor === "FloodPremiumWaitError" || (code === "FLOOD" && seconds != null)) {
     code = "FLOOD_WAIT";
   }
+
+  // Node socket errors (ECONNREFUSED, ETIMEDOUT…) from the proxy / network layer
+  const sysCode = (anyErr as { code?: unknown }).code;
+  if (!code && typeof sysCode === "string" && /^E[A-Z]+$/.test(sysCode)) code = sysCode;
 
   if (!code) {
     // Fallback: raw "420: FLOOD_WAIT_35 (caused by …)" or plain strings we threw ourselves.
@@ -60,21 +70,34 @@ const DEAD_SESSION_CODES = new Set([
   "SESSION_REVOKED",
   "SESSION_EXPIRED",
   "SESSION_DEAD",
+  "SESSION_PASSWORD_NEEDED",
   "UNAUTHORIZED",
-  "USER_DEACTIVATED",
 ]);
 
-const BANNED_CODES = new Set(["USER_DEACTIVATED_BAN", "PHONE_NUMBER_BANNED", "FROZEN_METHOD_INVALID", "FROZEN_PARTICIPANT_MISSING"]);
+const BANNED_CODES = new Set([
+  "USER_DEACTIVATED",
+  "USER_DEACTIVATED_BAN",
+  "PHONE_NUMBER_BANNED",
+  "FROZEN_METHOD_INVALID",
+  "FROZEN_PARTICIPANT_MISSING",
+  "ACCOUNT_FROZEN",
+]);
 
-/** Errors that mean the account itself is unusable (not the target, not the network). */
+/**
+ * Errors that mean the account itself is unusable (not the target, not the network).
+ * Every 401 from Telegram means the session is no longer logged in.
+ */
 export function accountFailureStatus(info: TgErrorInfo): "DEAD_SESSION" | "BANNED" | null {
   if (BANNED_CODES.has(info.code)) return "BANNED";
-  if (DEAD_SESSION_CODES.has(info.code)) return "DEAD_SESSION";
+  if (DEAD_SESSION_CODES.has(info.code) || info.rpc === 401) return "DEAD_SESSION";
   return null;
 }
 
 /** Connection / proxy / timeout problems — retry later, never blame the account or target. */
 export function isTransientError(info: TgErrorInfo): boolean {
+  // "...from multiple connections" (AUTH_KEY_DUPLICATED) must not look like a network error
+  if (accountFailureStatus(info)) return false;
+  if (/^E[A-Z]+$/.test(info.code)) return true;
   if (["TIMEOUT", "RPC_CALL_FAIL", "RPC_MCGET_FAIL", "INTERNAL", "WORKER_BUSY_TOO_LONG_RETRY", "MSG_WAIT_FAILED"].includes(info.code)) {
     return true;
   }
@@ -96,5 +119,31 @@ export function isFatalLinkError(info: TgErrorInfo): boolean {
     "CHAT_INVALID",
     "INVITE_REQUEST_SENT",
     "LINK_INVALID",
+    "CHANNEL_PUBLIC_GROUP_NA",
   ].includes(info.code);
 }
+
+/** Human readable Persian hint for the most common codes (logs / panel). */
+export const TG_ERROR_FA: Record<string, string> = {
+  FLOOD_WAIT: "محدودیت زمانی تلگرام",
+  PEER_FLOOD: "محدودیت اسپم",
+  USER_RESTRICTED: "اکانت محدود شده (اسپم)",
+  AUTH_KEY_UNREGISTERED: "سشن از اکانت خارج شده",
+  AUTH_KEY_DUPLICATED: "سشن هم‌زمان جای دیگری استفاده شد و باطل شد",
+  SESSION_REVOKED: "سشن لغو شده",
+  SESSION_PASSWORD_NEEDED: "سشن ناقص است (رمز دومرحله‌ای)",
+  USER_DEACTIVATED: "اکانت حذف شده",
+  USER_DEACTIVATED_BAN: "اکانت بن شده",
+  FROZEN_METHOD_INVALID: "اکانت فریز شده",
+  ACCOUNT_FROZEN: "اکانت فریز شده",
+  CHANNELS_TOO_MUCH: "اکانت در تعداد زیادی گروه عضو است",
+  USERS_TOO_MUCH: "ظرفیت گروه پر است",
+  INVITE_HASH_EXPIRED: "لینک دعوت منقضی شده",
+  INVITE_HASH_INVALID: "لینک دعوت نامعتبر است",
+  INVITE_REQUEST_SENT: "گروه نیاز به تأیید ادمین برای عضویت دارد",
+  CHANNEL_PRIVATE: "دسترسی به گروه وجود ندارد (احتمالاً بن شده)",
+  CHAT_ADMIN_REQUIRED: "دعوت عضو فقط برای ادمین‌ها مجاز است",
+  USER_BANNED_IN_CHANNEL: "اکانت در گروه محدود شده",
+  TIMEOUT: "پاسخ تلگرام دیر رسید",
+  CONTACT_LIMIT: "سقف افزودن مخاطب پر شد",
+};

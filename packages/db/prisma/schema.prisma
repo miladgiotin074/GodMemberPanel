@@ -91,6 +91,16 @@ model Account {
   phone           String?
   label           String?
   sessionString   String
+  /// Optional per-account client identity (from session JSON files); falls back to the panel api_id
+  apiId           Int?
+  apiHash         String?
+  deviceModel     String?
+  systemVersion   String?
+  appVersion      String?
+  langCode        String?
+  systemLangCode  String?
+  /// Data center of the session (informational)
+  dcId            Int?
   telegramUserId  String?
   username        String?
   status          AccountStatus @default(ACTIVE)
