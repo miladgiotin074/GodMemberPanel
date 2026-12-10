@@ -146,7 +146,7 @@ DATABASE_URL=$(dotenv_quote "$DATABASE_URL")
 REDIS_URL=redis://127.0.0.1:6379
 
 API_PORT=4000
-API_HOST=0.0.0.0
+API_HOST=127.0.0.1
 JWT_SECRET=$(dotenv_quote "$JWT_SECRET")
 CORS_ORIGIN=$(dotenv_quote "$PUBLIC_WEB_URL")
 PUBLIC_API_URL=$(dotenv_quote "$PUBLIC_API_URL")
@@ -200,8 +200,7 @@ sync_database_password() {
 
   log "Checking PostgreSQL login for ${dbuser}..."
   if ! pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
-    systemctl enable --now postgresql || true
-    pg_ctlcluster 16 main start || true
+    pg_start_clusters
   fi
 
   sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${dbuser}'" | grep -q 1 \
@@ -232,24 +231,6 @@ ensure_redis() {
     ss -ltnp | grep 6379 || true
     die "Free port 6379 and run this script again."
   fi
-}
-
-build_app() {
-  log "Installing npm dependencies & building..."
-  cd "$APP_DIR"
-  npm install --no-fund --no-audit
-  node node_modules/prisma/build/index.js generate --schema packages/db/prisma/schema.prisma
-  node scripts/with-env.js node node_modules/prisma/build/index.js db push --schema packages/db/prisma/schema.prisma --accept-data-loss
-  node node_modules/typescript/bin/tsc -p packages/shared/tsconfig.json
-  node node_modules/typescript/bin/tsc -p packages/db/tsconfig.json
-  node node_modules/typescript/bin/tsc -p apps/api/tsconfig.json
-  node node_modules/typescript/bin/tsc -p apps/worker/tsconfig.json
-  mkdir -p "$APP_DIR/apps/web"
-  cat > "$APP_DIR/apps/web/.env.local" <<EOF
-NEXT_PUBLIC_API_URL=${PUBLIC_API_URL}
-NEXT_PUBLIC_ALLOW_DEV_LOGIN=false
-EOF
-  (cd apps/web && node ../../node_modules/next/dist/bin/next build)
 }
 
 nginx_proxy_locations() {
@@ -354,30 +335,6 @@ EOF
   reload_nginx
 }
 
-setup_pm2() {
-  log "Starting services with PM2..."
-  cd "$APP_DIR"
-  set -a
-  # shellcheck disable=SC1091
-  source "$APP_DIR/.env"
-  set +a
-  export NODE_ENV=production
-  pm2 delete gmp-api >/dev/null 2>&1 || true
-  pm2 delete gmp-worker >/dev/null 2>&1 || true
-  pm2 delete gmp-web >/dev/null 2>&1 || true
-  pm2 start "$APP_DIR/apps/api/dist/index.js" --name gmp-api --cwd "$APP_DIR/apps/api"
-  pm2 start "$APP_DIR/apps/worker/dist/index.js" --name gmp-worker --cwd "$APP_DIR/apps/worker"
-  pm2 start "$APP_DIR/node_modules/next/dist/bin/next" --name gmp-web --cwd "$APP_DIR/apps/web" -- start -H 127.0.0.1 -p 3000
-  pm2 save
-  pm2 startup systemd -u root --hp /root | sed -n 's/^\$ //p' | bash || true
-  sleep 3
-  echo -n "API  :4000/health -> "
-  curl -sS -m 5 http://127.0.0.1:4000/health || echo FAIL
-  echo
-  echo -n "WEB  :3000        -> "
-  curl -sS -m 5 -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3000/ || echo FAIL
-}
-
 print_summary() {
   cat <<EOF
 
@@ -392,8 +349,9 @@ ${GREEN}========================================${NC}
 
  Useful:
    pm2 status
-   pm2 logs
-   pm2 restart all
+   pm2 logs gmp-worker
+   curl -s http://127.0.0.1:4000/health/ready
+   Backups: ${APP_DIR}/backups (daily at 04:00, before every update)
    curl -fsSL https://raw.githubusercontent.com/miladgiotin074/GodMemberPanel/main/install-ubuntu.sh -o /tmp/gmp-install.sh && sudo bash /tmp/gmp-install.sh
 
  Next:
@@ -413,20 +371,29 @@ pull_latest() {
 }
 
 deploy_release() {
+  # The commit running now: restored if the update has to stop
+  local prev
+  prev="$(git -C "$APP_DIR" rev-parse HEAD 2>/dev/null || true)"
   pull_latest
+  # shellcheck source=scripts/lib-deploy.sh
+  source "$APP_DIR/scripts/lib-deploy.sh"
+  migrate_env
   load_env
   sync_database_password
   ensure_redis
-  build_app
+  ensure_redis_persistence
+  deploy_code "$prev"
+  install_backup_cron
   setup_nginx "$DOMAIN"
-  setup_pm2
+  start_services
+  wait_ready
   print_summary
 }
 
 main() {
   need_root
   echo
-  echo "=== GMP installer v7 ==="
+  echo "=== GMP installer v8 ==="
   if [[ -f "$APP_DIR/.env" && -d "$APP_DIR/.git" ]]; then
     echo "=== God Member Panel — update ==="
     echo
@@ -458,7 +425,7 @@ main() {
   prompt PROXY_PASSWORD "SOCKS5 password (press Enter if none)" "-"
   [[ "$PROXY_USERNAME" == "-" ]] && PROXY_USERNAME=""
   [[ "$PROXY_PASSWORD" == "-" ]] && PROXY_PASSWORD=""
-  prompt WORKER_CONCURRENCY "Worker concurrency" "5"
+  prompt WORKER_CONCURRENCY "Orders processed side by side (editable later in the panel)" "20"
 
   DB_USER="gmp"
   DB_NAME="god_member_panel"

@@ -4,29 +4,44 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 
 /**
- * Tiny stale-while-revalidate cache: going back to a page shows the last data
- * instantly and refreshes it in the background. Also refetches when the Mini
- * App becomes visible again and (optionally) on an interval.
+ * Small stale-while-revalidate cache: going back to a page shows the last data
+ * instantly and refreshes it in the background. Refetches when the Mini App
+ * becomes visible again and (optionally) on an interval.
+ *
+ *  - an answer for a path that is no longer current is ignored (no flicker of
+ *    old filter results after typing fast)
+ *  - while a new path loads, the previous data stays on screen (keepPrevious)
+ *  - `stale` / `error` tell the page that what it shows may be old
  */
+const MAX_ENTRIES = 80;
 const cache = new Map<string, { data: unknown; at: number }>();
 const inflight = new Map<string, Promise<unknown>>();
 
+function remember(path: string, data: unknown) {
+  cache.delete(path);
+  cache.set(path, { data, at: Date.now() });
+  while (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value as string);
+}
+
 export function invalidate(prefix: string) {
-  for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
+  for (const key of [...cache.keys()]) if (key.startsWith(prefix)) cache.delete(key);
 }
 
 export function useApi<T>(
   path: string | null,
-  opts: { refreshMs?: number | ((data: T | undefined) => number | undefined) } = {},
+  opts: { refreshMs?: number | ((data: T | undefined) => number | undefined); keepPrevious?: boolean } = {},
 ) {
   const cached = path ? (cache.get(path)?.data as T | undefined) : undefined;
   const [data, setData] = useState<T | undefined>(cached);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(!cached && Boolean(path));
+  const [updatedAt, setUpdatedAt] = useState<number | null>(path ? (cache.get(path)?.at ?? null) : null);
   const dataRef = useRef(data);
   dataRef.current = data;
   const optsRef = useRef(opts);
   optsRef.current = opts;
+  const pathRef = useRef(path);
+  pathRef.current = path;
 
   const load = useCallback(async () => {
     if (!path) return;
@@ -38,25 +53,35 @@ export function useApi<T>(
         p.finally(() => inflight.delete(path)).catch(() => undefined);
       }
       const res = await p;
-      cache.set(path, { data: res, at: Date.now() });
+      remember(path, res);
+      if (pathRef.current !== path) return;
       setData(res);
       setError(null);
+      setUpdatedAt(Date.now());
     } catch (e) {
+      if (pathRef.current !== path) return;
       setError(e instanceof Error ? e.message : "خطا");
     } finally {
-      setLoading(false);
+      if (pathRef.current === path) setLoading(false);
     }
   }, [path]);
 
   useEffect(() => {
     if (!path) return;
     const hit = cache.get(path);
-    setData(hit?.data as T | undefined);
-    setLoading(!hit);
+    if (hit) {
+      setData(hit.data as T);
+      setUpdatedAt(hit.at);
+      setLoading(false);
+    } else {
+      if (!optsRef.current.keepPrevious) setData(undefined);
+      setLoading(true);
+    }
+    setError(null);
     void load();
   }, [path, load]);
 
-  // Polling (interval can depend on current data, e.g. only while orders run)
+  // Polling (interval can depend on the current data, e.g. only while orders run)
   useEffect(() => {
     if (!path) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -64,10 +89,7 @@ export function useApi<T>(
     const schedule = () => {
       const r = optsRef.current.refreshMs;
       const ms = typeof r === "function" ? r(dataRef.current) : r;
-      if (!ms) {
-        timer = setTimeout(schedule, 5000);
-        return;
-      }
+      if (!ms) return;
       timer = setTimeout(async () => {
         if (document.visibilityState === "visible") await load();
         if (!stopped) schedule();
@@ -75,7 +97,11 @@ export function useApi<T>(
     };
     schedule();
     const onVisible = () => {
-      if (document.visibilityState === "visible") void load();
+      if (document.visibilityState !== "visible") return;
+      void load();
+      // the interval may have changed with the data
+      if (timer) clearTimeout(timer);
+      schedule();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
@@ -89,12 +115,12 @@ export function useApi<T>(
     (next: T | ((prev: T | undefined) => T | undefined)) => {
       setData((prev) => {
         const value = typeof next === "function" ? (next as (p: T | undefined) => T | undefined)(prev) : next;
-        if (path && value !== undefined) cache.set(path, { data: value, at: Date.now() });
+        if (path && value !== undefined) remember(path, value);
         return value;
       });
     },
     [path],
   );
 
-  return { data, error, loading, reload: load, mutate };
+  return { data, error, loading, stale: Boolean(error && data), updatedAt, reload: load, mutate };
 }

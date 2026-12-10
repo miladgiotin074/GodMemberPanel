@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { API_URL, ApiError, clearSession, getStoredAdmin, getToken, loginWithTelegram, setSession, type AdminSession } from "@/lib/api";
+import { API_URL, ApiError, clearSession, getInitData, getStoredAdmin, getToken, loginWithTelegram, setSession, toApiError, type AdminSession } from "@/lib/api";
 import { Shell } from "./Shell";
 
 type AuthState = {
@@ -58,9 +58,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const tg = await getTelegram();
       setupTelegram(tg ?? undefined);
 
-      const initData = tg?.initData || "";
+      // From the SDK, or from the URL hash when telegram-web-app.js could not load
+      const initData = getInitData();
       const stored = getStoredAdmin();
-      const tgUserId = tg?.initDataUnsafe?.user?.id;
+      let tgUserId = tg?.initDataUnsafe?.user?.id;
+      if (!tgUserId && initData) {
+        try {
+          tgUserId = (JSON.parse(new URLSearchParams(initData).get("user") || "{}") as { id?: number }).id;
+        } catch {
+          /* ignore */
+        }
+      }
 
       if (initData) {
         // Same Telegram user as last time: open instantly, re-validate in background
@@ -95,7 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           body: JSON.stringify({}),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || "ورود آزمایشی ناموفق بود");
+        if (!res.ok) throw toApiError(data, res.status);
         setSession(data);
         setAdmin(data.admin);
         return;

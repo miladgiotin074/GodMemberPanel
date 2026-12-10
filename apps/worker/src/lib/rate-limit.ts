@@ -13,6 +13,7 @@ export const TEMPORARY_REASONS = new Set([
   "BUSY",
   "NETWORK",
   "CONTACT_LIMIT",
+  "STREAK",
 ]);
 
 export const QUOTA_FA: Record<QuotaBlock, string> = {
@@ -23,21 +24,21 @@ export const QUOTA_FA: Record<QuotaBlock, string> = {
 };
 
 export type InviteCheck =
-  | { ok: true; remaining: number }
+  | { ok: true; remaining: number; phones: boolean; contactsLeft: number }
   | { ok: false; reason: string; quota?: QuotaBlock; until?: Date };
 
 /**
- * Can this account send an invite right now? Clears an expired flood wait /
- * cooldown. needsJoin: the account is not in the group yet, so the join cap
- * applies as well.
+ * Can this account send an invite right now? Exact (reads its own activity).
+ * Clears an expired flood wait / cooldown. needsJoin: the account is not in the
+ * group yet, so the join cap applies as well. phones: it may import contacts.
  */
 export async function canAccountInvite(accountId: string, opts: { needsJoin?: boolean } = {}): Promise<InviteCheck> {
   const settings = await getSettings();
   const account = await prisma.account.findUnique({
     where: { id: accountId },
-    select: { status: true, floodWaitUntil: true, coolingUntil: true },
+    select: { status: true, floodWaitUntil: true, coolingUntil: true, contactsBlockedUntil: true, deletedAt: true },
   });
-  if (!account) return { ok: false, reason: "missing" };
+  if (!account || account.deletedAt) return { ok: false, reason: "DISABLED" };
 
   const now = new Date();
   if (account.status === "DISABLED" || account.status === "BANNED" || account.status === "DEAD_SESSION") {
@@ -51,8 +52,8 @@ export async function canAccountInvite(accountId: string, opts: { needsJoin?: bo
   }
   // A finished flood wait / cooldown means the account is healthy again
   if (account.status === "FLOOD_WAIT" || account.status === "COOLING") {
-    await prisma.account.update({
-      where: { id: accountId },
+    await prisma.account.updateMany({
+      where: { id: accountId, status: { in: ["FLOOD_WAIT", "COOLING"] } },
       data: { status: "ACTIVE", statusReason: null, floodWaitUntil: null, coolingUntil: null },
     });
   }
@@ -62,19 +63,26 @@ export async function canAccountInvite(accountId: string, opts: { needsJoin?: bo
   if (block) {
     return { ok: false, reason: block, quota: block, until: await quotaFreesAt(prisma, accountId, block, settings, now) };
   }
-  return { ok: true, remaining: remainingInvites(usage, settings) };
+  const contactsLeft = Math.max(0, settings.maxContactImportsPerAccount24h - usage.contacts24h);
+  const blocked = Boolean(account.contactsBlockedUntil && account.contactsBlockedUntil > now);
+  return { ok: true, remaining: remainingInvites(usage, settings), phones: !blocked && contactsLeft > 0, contactsLeft: blocked ? 0 : contactsLeft };
 }
 
-/** An invite request reached Telegram; added = the user really joined the group. */
-export async function recordInviteSent(accountId: string, orderId: string, added: boolean) {
+/**
+ * An invite request reached Telegram (counts toward the limits whatever its
+ * result). failed: an unknown failure — already-member / privacy / invalid
+ * answers are not the account's fault and do not count as failures.
+ */
+export async function recordInviteSent(accountId: string, orderId: string, opts: { added: boolean; failed: boolean }) {
   await prisma.$transaction([
     prisma.accountActivity.create({ data: { accountId, orderId, kind: "INVITE" } }),
-    ...(added ? [prisma.accountActivity.create({ data: { accountId, orderId, kind: "ADD" } })] : []),
+    ...(opts.added ? [prisma.accountActivity.create({ data: { accountId, orderId, kind: "ADD" } })] : []),
     prisma.account.update({
       where: { id: accountId },
       data: {
         lastUsedAt: new Date(),
-        ...(added ? { successCount: { increment: 1 } } : { failCount: { increment: 1 } }),
+        ...(opts.added ? { successCount: { increment: 1 } } : {}),
+        ...(opts.failed ? { failCount: { increment: 1 } } : {}),
       },
     }),
   ]);
@@ -82,6 +90,7 @@ export async function recordInviteSent(accountId: string, orderId: string, added
 
 export async function recordJoin(accountId: string, orderId: string) {
   await recordActivity(prisma, accountId, "JOIN", orderId);
+  await prisma.account.update({ where: { id: accountId }, data: { lastUsedAt: new Date() } }).catch(() => undefined);
 }
 
 export async function recordContactImport(accountId: string, orderId: string) {
@@ -94,35 +103,24 @@ export async function applyFloodWait(accountId: string, seconds: number) {
   const until = new Date(Date.now() + waitMs);
   await prisma.account.update({
     where: { id: accountId },
-    data: {
-      status: "FLOOD_WAIT",
-      floodWaitUntil: until,
-      statusReason: `FloodWait ${seconds}s`,
-    },
+    data: { status: "FLOOD_WAIT", floodWaitUntil: until, statusReason: `FLOOD_WAIT: ${seconds}s` },
   });
   return until;
 }
 
-export async function applyPeerFlood(accountId: string) {
+export async function applyPeerFlood(accountId: string, code = "PEER_FLOOD") {
   const settings = await getSettings();
   const until = new Date(Date.now() + settings.peerFloodDisableHours * 3600 * 1000);
   await prisma.account.update({
     where: { id: accountId },
-    data: {
-      status: "COOLING",
-      coolingUntil: until,
-      statusReason: "PEER_FLOOD (spam-limited)",
-    },
+    data: { status: "COOLING", coolingUntil: until, statusReason: `${code}: محدودیت اسپم` },
   });
   return until;
 }
 
-/** Rest an account for a fixed time without the flood multiplier (e.g. contact import limit). */
-export async function applyRest(accountId: string, seconds: number, reason: string) {
-  const until = new Date(Date.now() + seconds * 1000);
-  await prisma.account.update({
-    where: { id: accountId },
-    data: { status: "FLOOD_WAIT", floodWaitUntil: until, statusReason: reason.slice(0, 500) },
-  });
+/** Telegram's contact import limit: usernames still work, phones wait until then. */
+export async function applyContactBlock(accountId: string, hours = 6) {
+  const until = new Date(Date.now() + hours * 3600_000);
+  await prisma.account.update({ where: { id: accountId }, data: { contactsBlockedUntil: until } });
   return until;
 }

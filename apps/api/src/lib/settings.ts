@@ -1,21 +1,19 @@
 import { prisma } from "@gmp/db";
-import { DEFAULT_PROXY, DEFAULT_RATE_LIMITS } from "@gmp/shared";
+import { BOOL_SETTING_KEYS, DEFAULT_PROXY, DEFAULT_RATE_LIMITS, matchPreset, NUMBER_RULES } from "@gmp/shared";
 import { config } from "../config";
 
+/**
+ * Seed the settings row from .env on the very first start. Later starts never
+ * overwrite what an admin chose in the panel; only an empty api_id / api_hash
+ * is filled from .env (nothing to overwrite there).
+ */
 export async function ensureSettings() {
   const existing = await prisma.settings.findUnique({ where: { id: 1 } });
   if (existing) {
-    // Keep DB api/proxy in sync with .env when still empty
     const patch: Record<string, unknown> = {};
     if ((!existing.apiId || existing.apiId === 0) && config.tgApiId) patch.apiId = config.tgApiId;
     if (!existing.apiHash && config.tgApiHash) patch.apiHash = config.tgApiHash;
-    if (existing.proxyHost === DEFAULT_PROXY.host && config.proxyHost) {
-      patch.proxyHost = config.proxyHost;
-      patch.proxyPort = config.proxyPort;
-    }
-    if (Object.keys(patch).length) {
-      return prisma.settings.update({ where: { id: 1 }, data: patch });
-    }
+    if (Object.keys(patch).length) return prisma.settings.update({ where: { id: 1 }, data: patch });
     return existing;
   }
 
@@ -43,8 +41,11 @@ export async function getSettings() {
   return getSettingsCached();
 }
 
-export function settingsToPublic(s: Awaited<ReturnType<typeof getSettings>>) {
-  return {
+type SettingsRow = Awaited<ReturnType<typeof getSettings>>;
+
+/** Everything the panel may read — secrets masked. */
+export function settingsToPublic(s: SettingsRow) {
+  const out: Record<string, unknown> = {
     proxyHost: s.proxyHost,
     proxyPort: s.proxyPort,
     proxyUsername: s.proxyUsername,
@@ -53,23 +54,15 @@ export function settingsToPublic(s: Awaited<ReturnType<typeof getSettings>>) {
     apiId: s.apiId,
     apiHash: s.apiHash ? `${s.apiHash.slice(0, 4)}…` : "",
     hasApiHash: Boolean(s.apiHash),
-    inviteDelayMinMs: s.inviteDelayMinMs,
-    inviteDelayMaxMs: s.inviteDelayMaxMs,
-    joinDelayMs: s.joinDelayMs,
-    leaveDelayMs: s.leaveDelayMs,
-    accountSwitchDelayMs: s.accountSwitchDelayMs,
-    maxInvitesPerAccountPerHour: s.maxInvitesPerAccountPerHour,
-    maxInvitesPerAccountPerDay: s.maxInvitesPerAccountPerDay,
-    maxAddsPerAccount24h: s.maxAddsPerAccount24h,
-    maxJoinsPerAccount24h: s.maxJoinsPerAccount24h,
-    parallelAccountsPerOrder: s.parallelAccountsPerOrder,
-    leaveAfterOrder: s.leaveAfterOrder,
-    maxConcurrentAccountsGlobal: s.maxConcurrentAccountsGlobal,
-    maxAccountsPerOrder: s.maxAccountsPerOrder,
-    floodSleepThresholdSec: s.floodSleepThresholdSec,
-    floodCooldownMultiplier: s.floodCooldownMultiplier,
-    peerFloodDisableHours: s.peerFloodDisableHours,
-    maxJoinRetries: s.maxJoinRetries,
+    timezone: s.timezone,
+    defaultCountryCode: s.defaultCountryCode,
+    preset: matchPreset(s),
     updatedAt: s.updatedAt,
   };
+  for (const key of Object.keys(NUMBER_RULES)) {
+    if (key === "proxyPort" || key === "apiId") continue;
+    out[key] = (s as unknown as Record<string, unknown>)[key];
+  }
+  for (const key of BOOL_SETTING_KEYS) out[key] = (s as unknown as Record<string, unknown>)[key];
+  return out;
 }

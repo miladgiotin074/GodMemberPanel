@@ -6,6 +6,7 @@ import { useAuth } from "@/components/AuthProvider";
 import { useApi } from "@/hooks/useApi";
 import { Badge, Button, Card, Dialog, Empty, Field, Input, ListSkeleton, Notice, SectionTitle, Sheet, SheetAction } from "@/components/Shell";
 import { toast } from "@/components/Toast";
+import { toEnDigits } from "@/lib/format";
 
 type Admin = {
   id: string;
@@ -14,6 +15,9 @@ type Admin = {
   displayName: string | null;
   role: string;
   isActive: boolean;
+  notify: boolean;
+  /** Defined in the server .env: always an active super admin */
+  envLocked: boolean;
 };
 
 export default function AdminsPage() {
@@ -34,7 +38,8 @@ export default function AdminsPage() {
     );
   }
 
-  const idValid = /^\d{3,20}$/.test(telegramId.trim());
+  // Persian / Arabic digits are fine too
+  const idValid = /^\d{3,20}$/.test(toEnDigits(telegramId).trim());
 
   async function run(key: string, fn: () => Promise<unknown>, ok: string) {
     setBusy(key);
@@ -55,7 +60,7 @@ export default function AdminsPage() {
   async function add() {
     const ok = await run(
       "add",
-      () => api("/api/admins", { method: "POST", body: { telegramId: telegramId.trim(), username: username.trim() || undefined, role: "ADMIN" } }),
+      () => api("/api/admins", { method: "POST", body: { telegramId: toEnDigits(telegramId).trim(), username: username.trim() || undefined, role: "ADMIN" } }),
       "ادمین اضافه شد",
     );
     if (ok) {
@@ -121,6 +126,8 @@ export default function AdminsPage() {
                   <div className="flex shrink-0 flex-col items-end gap-1">
                     <Badge tone={admin.role}>{admin.role}</Badge>
                     {!admin.isActive && <span className="text-[11px] text-[var(--muted)]">غیرفعال</span>}
+                    {admin.envLocked && <span className="text-[11px] text-[var(--muted)]">از ‎.env سرور</span>}
+                    {!admin.notify && <span className="text-[11px] text-[var(--muted)]">اعلان خاموش</span>}
                   </div>
                 </button>
               );
@@ -132,7 +139,24 @@ export default function AdminsPage() {
       <Sheet open={!!sheet} title={sheet ? sheet.displayName || sheet.username || sheet.telegramId : ""} onClose={() => setSheet(null)}>
         {sheet && (
           <div className="overflow-hidden rounded-2xl bg-[var(--surface)]">
+            {sheet.envLocked && (
+              <div className="px-4 py-3 text-[12px] leading-5 text-[var(--muted)]">
+                این ادمین در فایل ‎.env سرور (ADMIN_TELEGRAM_IDS) تعریف شده و همیشه مدیر ارشد فعال است. برای تغییر، آن فایل را روی سرور ویرایش کنید.
+              </div>
+            )}
             <SheetAction
+              disabled={!!busy}
+              onClick={() =>
+                void run(
+                  "notify",
+                  () => api(`/api/admins/${sheet.id}`, { method: "PATCH", body: { notify: !sheet.notify } }),
+                  sheet.notify ? "اعلان‌های ربات برای این ادمین خاموش شد" : "اعلان‌های ربات برای این ادمین روشن شد",
+                )
+              }
+            >
+              {sheet.notify ? "خاموش کردن اعلان‌های ربات" : "روشن کردن اعلان‌های ربات"}
+            </SheetAction>
+            {!sheet.envLocked && <SheetAction
               disabled={!!busy}
               onClick={() =>
                 void run(
@@ -144,8 +168,8 @@ export default function AdminsPage() {
               hint={sheet.isActive ? "دسترسی فوراً قطع می‌شود" : undefined}
             >
               {sheet.isActive ? "غیرفعال کردن" : "فعال کردن"}
-            </SheetAction>
-            <SheetAction
+            </SheetAction>}
+            {!sheet.envLocked && <SheetAction
               disabled={!!busy}
               onClick={() =>
                 void run(
@@ -160,9 +184,9 @@ export default function AdminsPage() {
               }
               hint={sheet.role === "SUPER_ADMIN" ? "دیگر نمی‌تواند تنظیمات و ادمین‌ها را تغییر دهد" : "به تنظیمات و ادمین‌ها دسترسی کامل می‌گیرد"}
             >
-              {sheet.role === "SUPER_ADMIN" ? "تبدیل به ادمین عادی" : "ارتقا به سوپرادمین"}
-            </SheetAction>
-            <SheetAction
+              {sheet.role === "SUPER_ADMIN" ? "تبدیل به ادمین عادی" : "ارتقا به مدیر ارشد"}
+            </SheetAction>}
+            {!sheet.envLocked && <SheetAction
               danger
               disabled={!!busy}
               onClick={() => {
@@ -171,7 +195,7 @@ export default function AdminsPage() {
               }}
             >
               حذف ادمین
-            </SheetAction>
+            </SheetAction>}
           </div>
         )}
       </Sheet>

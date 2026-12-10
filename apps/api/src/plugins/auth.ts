@@ -2,6 +2,7 @@ import fp from "fastify-plugin";
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from "fastify";
 import { findActiveAdmin, validateInitData } from "../lib/auth";
 import { config } from "../config";
+import { ERROR_FA } from "@gmp/shared";
 
 declare module "@fastify/jwt" {
   interface FastifyJWT {
@@ -40,21 +41,6 @@ async function loadAdmin(telegramId: string) {
   return admin;
 }
 
-/** Verify a raw JWT (used by SSE where headers cannot be set) */
-export async function userFromToken(
-  app: { jwt: { verify: <T>(token: string) => T } },
-  token: string,
-) {
-  try {
-    const payload = app.jwt.verify<{ sub: string; telegramId: string; role: string }>(token);
-    const admin = await loadAdmin(payload.telegramId);
-    if (!admin) return null;
-    return { sub: admin.id, telegramId: admin.telegramId, role: admin.role };
-  } catch {
-    return null;
-  }
-}
-
 const authPlugin: FastifyPluginAsync = fp(
   async (app) => {
     app.decorate("authenticate", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -76,11 +62,11 @@ const authPlugin: FastifyPluginAsync = fp(
       if (typeof initData === "string" && initData) {
         const user = validateInitData(initData, config.botToken);
         if (!user) {
-          return reply.code(401).send({ error: "Invalid Telegram initData" });
+          return reply.code(401).send({ error: ERROR_FA.INVALID_INIT_DATA, code: "INVALID_INIT_DATA" });
         }
         const admin = await loadAdmin(String(user.id));
         if (!admin) {
-          return reply.code(403).send({ error: "Not an admin" });
+          return reply.code(403).send({ error: ERROR_FA.NOT_ADMIN, code: "NOT_ADMIN" });
         }
         req.user = { sub: admin.id, telegramId: admin.telegramId, role: admin.role };
         // Hand out a fresh token so the client can stop sending initData
@@ -89,12 +75,12 @@ const authPlugin: FastifyPluginAsync = fp(
         return;
       }
 
-      return reply.code(401).send({ error: "Unauthorized" });
+      return reply.code(401).send({ error: ERROR_FA.UNAUTHORIZED, code: "UNAUTHORIZED" });
     });
 
     app.decorate("requireSuperAdmin", async (req: FastifyRequest, reply: FastifyReply) => {
       if (req.user?.role !== "SUPER_ADMIN") {
-        return reply.code(403).send({ error: "Forbidden" });
+        return reply.code(403).send({ error: ERROR_FA.SUPER_ADMIN_ONLY, code: "SUPER_ADMIN_ONLY" });
       }
     });
   },

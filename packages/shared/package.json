@@ -20,6 +20,30 @@
     "./mtproto": {
       "types": "./dist/mtproto.d.ts",
       "default": "./dist/mtproto.js"
+    },
+    "./constants": {
+      "types": "./dist/constants.d.ts",
+      "default": "./dist/constants.js"
+    },
+    "./messages-fa": {
+      "types": "./dist/messages-fa.d.ts",
+      "default": "./dist/messages-fa.js"
+    },
+    "./settings-rules": {
+      "types": "./dist/settings-rules.d.ts",
+      "default": "./dist/settings-rules.js"
+    },
+    "./tz": {
+      "types": "./dist/tz.d.ts",
+      "default": "./dist/tz.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "default": "./dist/types.js"
+    },
+    "./tg-errors": {
+      "types": "./dist/tg-errors.d.ts",
+      "default": "./dist/tg-errors.js"
     }
   },
   "scripts": {
@@ -43,6 +67,24 @@
       ],
       "mtproto": [
         "./dist/mtproto.d.ts"
+      ],
+      "constants": [
+        "./dist/constants.d.ts"
+      ],
+      "messages-fa": [
+        "./dist/messages-fa.d.ts"
+      ],
+      "settings-rules": [
+        "./dist/settings-rules.d.ts"
+      ],
+      "tz": [
+        "./dist/tz.d.ts"
+      ],
+      "types": [
+        "./dist/types.d.ts"
+      ],
+      "tg-errors": [
+        "./dist/tg-errors.d.ts"
       ]
     }
   }

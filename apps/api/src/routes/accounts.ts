@@ -1,16 +1,33 @@
-import type { FastifyPluginAsync } from "fastify";
-import { getUsage, prisma, type Prisma } from "@gmp/db";
+import { randomBytes } from "node:crypto";
+import type { FastifyPluginAsync, FastifyRequest } from "fastify";
+import { availabilityOf, prisma, usageOf, type Prisma, type PoolRow } from "@gmp/db";
 import type { z } from "zod";
-import { bulkImportAccountsSchema, importAccountSchema } from "@gmp/shared";
-import { canonicalSession, parseSessionString, SessionFormatError, type ParsedSession } from "@gmp/shared/session";
+import {
+  bulkAccountsSchema,
+  bulkImportAccountsSchema,
+  importAccountSchema,
+  LIVE_ORDER_STATUSES,
+  LOCK_KEYS,
+  MAX_IMPORT_ROWS,
+} from "@gmp/shared";
+import { parseSessionString, SessionFormatError, sessionKeyOf, type ParsedSession } from "@gmp/shared/session";
 import { enqueueAccountHealth } from "../lib/queue";
-import { healthCheckAccount } from "../lib/accounts";
+import { healthCheckAccount, lockedAccounts, poolSnapshot } from "../lib/accounts";
 import { getSettings } from "../lib/settings";
+import { redis } from "../lib/redis";
+import { fail, validationFail } from "../lib/errors";
+import { audit } from "../lib/audit";
+import { rateLimit } from "../lib/rate-limit";
 
 const ACCOUNT_STATUSES = ["ACTIVE", "COOLING", "FLOOD_WAIT", "BANNED", "DEAD_SESSION", "DISABLED"];
+const FILTERS = ["ready", "limit", "resting", "dead", "disabled", "never_checked", "idle", "in_order", "busy"] as const;
+const SORTS = ["created", "last_used", "success_rate", "adds24h", "invites24h", "status"] as const;
+/** Imports bigger than this run in the background with progress */
+const SYNC_IMPORT_ROWS = 2_000;
 
 type ImportItem = z.infer<typeof importAccountSchema>;
 type ImportError = { line: number; reason: string };
+type ImportResult = { imported: number; restored: number; duplicates: number; invalid: number; errors: ImportError[]; ids: string[] };
 
 function normalizePhone(phone?: string) {
   if (!phone) return undefined;
@@ -18,32 +35,28 @@ function normalizePhone(phone?: string) {
   return digits.length >= 5 ? `+${digits}` : undefined;
 }
 
-/** Canonical form of every stored session, for duplicate detection across formats */
-async function storedSessionKeys() {
-  const keys = new Set<string>();
-  let cursor: string | undefined;
-  for (;;) {
-    const rows = await prisma.account.findMany({
-      select: { id: true, sessionString: true },
-      orderBy: { id: "asc" },
-      take: 2000,
-      ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
-    });
-    for (const r of rows) keys.add(canonicalSession(r.sessionString) ?? r.sessionString);
-    if (rows.length < 2000) break;
-    cursor = rows[rows.length - 1].id;
+async function withImportLock<T>(fn: () => Promise<T>): Promise<T | null> {
+  const token = randomBytes(8).toString("hex");
+  const ok = await redis.set(LOCK_KEYS.importLock, token, "EX", 1800, "NX");
+  if (!ok) return null;
+  try {
+    return await fn();
+  } finally {
+    const cur = await redis.get(LOCK_KEYS.importLock).catch(() => null);
+    if (cur === token) await redis.del(LOCK_KEYS.importLock).catch(() => undefined);
   }
-  return keys;
 }
 
 /**
  * Validate + normalise sessions (GramJS, Telethon and Pyrogram strings are
  * accepted and stored in one canonical format), skip duplicates of the input
- * and of the pool, insert, and queue a health check for each new account.
+ * and of the pool (by sessionKey — one indexed lookup), restore soft-deleted
+ * rows with the same session (they keep their rate-limit history), insert in
+ * batches and queue a health check for each new account.
  */
-async function importAccounts(items: ImportItem[], lineNumbers?: number[]) {
+async function importAccounts(items: ImportItem[], lineNumbers?: number[], onProgress?: (done: number) => Promise<void>): Promise<ImportResult> {
   const errors: ImportError[] = [];
-  const unique = new Map<string, ImportItem & { dcId: number; telegramUserId?: string }>();
+  const unique = new Map<string, ImportItem & { key: string; dcId: number; telegramUserId?: string }>();
   let duplicates = 0;
 
   items.forEach((item, i) => {
@@ -55,12 +68,14 @@ async function importAccounts(items: ImportItem[], lineNumbers?: number[]) {
       errors.push({ line, reason: err instanceof SessionFormatError ? (err as Error).message : "Invalid session string" });
       return;
     }
-    if (unique.has(parsed.session)) {
+    const key = sessionKeyOf(parsed.session);
+    if (unique.has(key)) {
       duplicates++;
       return;
     }
-    unique.set(parsed.session, {
+    unique.set(key, {
       ...item,
+      key,
       sessionString: parsed.session,
       phone: normalizePhone(item.phone),
       dcId: parsed.dcId,
@@ -69,21 +84,49 @@ async function importAccounts(items: ImportItem[], lineNumbers?: number[]) {
     });
   });
 
-  const existing = unique.size ? await storedSessionKeys() : new Set<string>();
-  const fresh = [...unique.values()].filter((i) => {
-    if (!existing.has(i.sessionString)) return true;
-    duplicates++;
-    return false;
-  });
+  const keys = [...unique.keys()];
+  const existing = new Map<string, { id: string; deletedAt: Date | null }>();
+  for (let i = 0; i < keys.length; i += 1000) {
+    const rows = await prisma.account.findMany({
+      where: { sessionKey: { in: keys.slice(i, i + 1000) } },
+      select: { id: true, sessionKey: true, deletedAt: true },
+      orderBy: { createdAt: "asc" },
+    });
+    for (const r of rows) {
+      const prev = existing.get(r.sessionKey!);
+      // Prefer the row that is not deleted
+      if (!prev || (prev.deletedAt && !r.deletedAt)) existing.set(r.sessionKey!, { id: r.id, deletedAt: r.deletedAt });
+    }
+  }
 
   const ids: string[] = [];
-  for (const item of fresh) {
-    const account = await prisma.account.create({
-      data: {
+  const restoreIds: string[] = [];
+  const fresh: Array<ImportItem & { key: string; dcId: number; telegramUserId?: string }> = [];
+  for (const item of unique.values()) {
+    const ex = existing.get(item.key);
+    if (!ex) fresh.push(item);
+    else if (ex.deletedAt) restoreIds.push(ex.id);
+    else duplicates++;
+  }
+
+  if (restoreIds.length) {
+    await prisma.account.updateMany({
+      where: { id: { in: restoreIds } },
+      data: { deletedAt: null, status: "ACTIVE", statusReason: null },
+    });
+    ids.push(...restoreIds);
+  }
+
+  let done = 0;
+  for (let i = 0; i < fresh.length; i += 500) {
+    const batch = fresh.slice(i, i + 500);
+    const created = await prisma.account.createManyAndReturn({
+      data: batch.map((item) => ({
         phone: item.phone,
         sessionString: item.sessionString,
+        sessionKey: item.key,
         label: item.label || null,
-        status: "ACTIVE",
+        status: "ACTIVE" as const,
         dcId: item.dcId,
         telegramUserId: item.telegramUserId,
         // api_id without its api_hash is useless — the panel-wide pair is used then
@@ -94,13 +137,22 @@ async function importAccounts(items: ImportItem[], lineNumbers?: number[]) {
         appVersion: item.appVersion || null,
         langCode: item.langCode || null,
         systemLangCode: item.systemLangCode || null,
-      },
+      })),
       select: { id: true },
     });
-    ids.push(account.id);
+    ids.push(...created.map((c) => c.id));
+    done += batch.length;
+    await onProgress?.(done);
   }
   await enqueueAccountHealth(ids);
-  return { imported: ids.length, duplicates, invalid: errors.length, errors: errors.slice(0, 20), ids };
+  return {
+    imported: ids.length - restoreIds.length,
+    restored: restoreIds.length,
+    duplicates,
+    invalid: errors.length,
+    errors: errors.slice(0, 200),
+    ids,
+  };
 }
 
 /** Field names used by common session JSON files (Telethon/TData converters, sellers…) */
@@ -173,18 +225,65 @@ function parseImportText(text: string): { items: ImportItem[]; lines: number[]; 
   return { items, lines, errors };
 }
 
+/** Accounts attached (not skipped) to a live order. */
+async function accountsInLiveOrders(ids?: string[]) {
+  const rows = await prisma.orderAccount.findMany({
+    where: { skipped: false, order: { status: { in: LIVE_ORDER_STATUSES as never } }, ...(ids ? { accountId: { in: ids } } : {}) },
+    select: { accountId: true },
+    distinct: ["accountId"],
+  });
+  return new Set(rows.map((r) => r.accountId));
+}
+
+/** Soft delete: hidden at once, purged after a few days (rate-limit history survives a re-import). */
+async function softDelete(ids: string[]) {
+  if (!ids.length) return { deleted: 0, skipped: [] as Array<{ id: string; code: string }> };
+  const [busy, inOrder] = await Promise.all([lockedAccounts(ids), accountsInLiveOrders(ids)]);
+  const skipped: Array<{ id: string; code: string }> = [];
+  const ok: string[] = [];
+  for (const id of ids) {
+    if (busy.has(id)) skipped.push({ id, code: "ACCOUNT_BUSY" });
+    else if (inOrder.has(id)) skipped.push({ id, code: "ACCOUNT_IN_ORDER" });
+    else ok.push(id);
+  }
+  if (ok.length) {
+    await prisma.account.updateMany({
+      where: { id: { in: ok }, deletedAt: null },
+      data: { deletedAt: new Date(), status: "DISABLED", statusReason: "Deleted by admin" },
+    });
+  }
+  return { deleted: ok.length, skipped };
+}
+
+function importProgressKey(id: string) {
+  return `gmp:import:${id}`;
+}
+
 const accountRoutes: FastifyPluginAsync = async (app) => {
   app.addHook("preHandler", app.authenticate);
 
+  /** Server-paged list with filters / sort computed from the pool snapshot. */
   app.get("/", async (req) => {
-    const q = req.query as { status?: string; search?: string };
+    const q = req.query as {
+      status?: string;
+      search?: string;
+      filter?: string;
+      idleDays?: string;
+      sort?: string;
+      dir?: string;
+      cursor?: string;
+      limit?: string;
+    };
+    const take = Math.min(Math.max(Number(q.limit) || 50, 1), 200);
+    const offset = Math.max(Number(q.cursor) || 0, 0);
     const search = q.search?.trim();
     const where: Prisma.AccountWhereInput = {
+      deletedAt: null,
       ...(q.status && ACCOUNT_STATUSES.includes(q.status) ? { status: q.status as never } : {}),
       ...(search
         ? {
             OR: [
-              { phone: { contains: search } },
+              { phone: { contains: search.replace(/\s/g, "") } },
               { username: { contains: search.replace(/^@/, ""), mode: "insensitive" } },
               { label: { contains: search, mode: "insensitive" } },
               { telegramUserId: { contains: search } },
@@ -194,10 +293,69 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
     };
 
     const settings = await getSettings();
-    const [accounts, stats] = await Promise.all([
+    const now = new Date();
+    const [base, snapshot, statusStats] = await Promise.all([
       prisma.account.findMany({
         where,
-        orderBy: { createdAt: "desc" },
+        select: { id: true, createdAt: true, successCount: true, failCount: true, lastHealthAt: true, lastUsedAt: true, status: true },
+      }),
+      poolSnapshot(),
+      prisma.account.groupBy({ by: ["status"], where: { deletedAt: null }, _count: true }),
+    ]);
+    const snap = new Map<string, PoolRow>(snapshot.map((r) => [r.id, r]));
+    const filter = FILTERS.includes(q.filter as (typeof FILTERS)[number]) ? (q.filter as (typeof FILTERS)[number]) : null;
+    const inOrder = filter === "in_order" ? await accountsInLiveOrders() : null;
+    const busy = filter === "busy" ? await lockedAccounts(base.map((b) => b.id)) : null;
+    const idleBefore = now.getTime() - Math.max(1, Number(q.idleDays) || 7) * 86_400_000;
+
+    const avail = (id: string) => {
+      const r = snap.get(id);
+      return r ? availabilityOf(r, settings, now) : null;
+    };
+    let list = base.filter((a) => {
+      if (!filter) return true;
+      const st = avail(a.id)?.state;
+      switch (filter) {
+        case "ready":
+          return st === "ready";
+        case "limit":
+          return st === "limit";
+        case "resting":
+          return st === "resting";
+        case "dead":
+          return st === "dead";
+        case "disabled":
+          return st === "disabled";
+        case "never_checked":
+          return !a.lastHealthAt;
+        case "idle":
+          return !a.lastUsedAt || a.lastUsedAt.getTime() < idleBefore;
+        case "in_order":
+          return inOrder!.has(a.id);
+        case "busy":
+          return busy!.has(a.id);
+      }
+      return true;
+    });
+
+    const sort = SORTS.includes(q.sort as (typeof SORTS)[number]) ? (q.sort as (typeof SORTS)[number]) : "created";
+    const dir = q.dir === "asc" ? 1 : -1;
+    const rate = (a: (typeof base)[number]) => (a.successCount + a.failCount ? a.successCount / (a.successCount + a.failCount) : -1);
+    list = list.sort((a, b) => {
+      let d = 0;
+      if (sort === "created") d = a.createdAt.getTime() - b.createdAt.getTime();
+      else if (sort === "last_used") d = (a.lastUsedAt?.getTime() ?? 0) - (b.lastUsedAt?.getTime() ?? 0);
+      else if (sort === "success_rate") d = rate(a) - rate(b);
+      else if (sort === "adds24h") d = (snap.get(a.id)?.adds24h ?? 0) - (snap.get(b.id)?.adds24h ?? 0);
+      else if (sort === "invites24h") d = (snap.get(a.id)?.inv24h ?? 0) - (snap.get(b.id)?.inv24h ?? 0);
+      else if (sort === "status") d = a.status.localeCompare(b.status);
+      return d * dir || (a.id < b.id ? -1 : 1);
+    });
+
+    const pageIds = list.slice(offset, offset + take).map((a) => a.id);
+    const [details, locked] = await Promise.all([
+      prisma.account.findMany({
+        where: { id: { in: pageIds } },
         select: {
           id: true,
           phone: true,
@@ -208,6 +366,7 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
           statusReason: true,
           floodWaitUntil: true,
           coolingUntil: true,
+          contactsBlockedUntil: true,
           lastUsedAt: true,
           lastHealthAt: true,
           successCount: true,
@@ -215,62 +374,190 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
           createdAt: true,
         },
       }),
-      prisma.account.groupBy({ by: ["status"], _count: true }),
+      lockedAccounts(pageIds),
     ]);
+    const byId = new Map(details.map((d) => [d.id, d]));
 
-    // Rolling usage against the limits (same numbers the worker enforces)
-    const usage = await getUsage(prisma, accounts.map((a) => a.id));
+    const availability = { ready: 0, limit: 0, resting: 0, dead: 0, disabled: 0 };
+    for (const r of snapshot) availability[availabilityOf(r, settings, now).state]++;
 
     return {
-      accounts: accounts.map((a) => {
-        const u = usage.get(a.id)!;
-        return {
-          ...a,
-          usage: u,
-          // kept for older panel builds
-          invitesToday: u.invites24h,
-          invitesHour: u.invites1h,
-        };
-      }),
+      accounts: pageIds
+        .map((id) => byId.get(id))
+        .filter((a): a is NonNullable<typeof a> => Boolean(a))
+        .map((a) => {
+          const r = snap.get(a.id);
+          const u = r ? usageOf(r) : { invites1h: 0, invites24h: 0, adds24h: 0, joins24h: 0, contacts24h: 0 };
+          const av = avail(a.id);
+          return {
+            ...a,
+            usage: u,
+            availability: av?.state ?? "ready",
+            freesAt: av && (av.state === "limit" || av.state === "resting") ? av.freesAt : null,
+            busy: locked.has(a.id),
+            // kept for older panel builds
+            invitesToday: u.invites24h,
+            invitesHour: u.invites1h,
+          };
+        }),
+      total: list.length,
+      nextCursor: offset + take < list.length ? String(offset + take) : null,
       limits: {
         invitesPerHour: settings.maxInvitesPerAccountPerHour,
         invitesPer24h: settings.maxInvitesPerAccountPerDay,
         addsPer24h: settings.maxAddsPerAccount24h,
         joinsPer24h: settings.maxJoinsPerAccount24h,
+        contactsPer24h: settings.maxContactImportsPerAccount24h,
       },
-      stats: Object.fromEntries(stats.map((s) => [s.status, s._count])),
+      stats: Object.fromEntries(statusStats.map((s) => [s.status, s._count])),
+      availability,
     };
   });
 
-  app.post("/", async (req, reply) => {
-    const parsed = importAccountSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ error: parsed.error.flatten() });
-    }
-    const res = await importAccounts([parsed.data]);
-    if (res.invalid) return reply.code(400).send({ error: res.errors[0]?.reason || "Invalid session string" });
-    if (!res.imported) return reply.code(409).send({ error: "This session is already in the pool" });
-    return { account: { id: res.ids[0] }, ...res };
+  /** One account with its usage, recent results and current orders (live sheet). */
+  app.get("/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const account = await prisma.account.findFirst({
+      where: { id, deletedAt: null },
+      select: {
+        id: true,
+        phone: true,
+        label: true,
+        telegramUserId: true,
+        username: true,
+        status: true,
+        statusReason: true,
+        floodWaitUntil: true,
+        coolingUntil: true,
+        contactsBlockedUntil: true,
+        lastUsedAt: true,
+        lastHealthAt: true,
+        successCount: true,
+        failCount: true,
+        dcId: true,
+        createdAt: true,
+      },
+    });
+    if (!account) return fail(reply, 404, "NOT_FOUND");
+    const settings = await getSettings();
+    const [snapshot, recent, orders, locked] = await Promise.all([
+      poolSnapshot(),
+      prisma.inviteResult.findMany({
+        where: { accountId: id },
+        orderBy: { createdAt: "desc" },
+        take: 20,
+        select: { status: true, errorCode: true, createdAt: true, orderId: true, target: { select: { value: true, kind: true } } },
+      }),
+      prisma.orderAccount.findMany({
+        where: { accountId: id, order: { status: { in: LIVE_ORDER_STATUSES as never } } },
+        select: {
+          orderId: true,
+          inviteCount: true,
+          addCount: true,
+          joinedAt: true,
+          leftAt: true,
+          skipReason: true,
+          order: { select: { title: true, groupTitle: true, status: true } },
+        },
+      }),
+      lockedAccounts([id]),
+    ]);
+    const row = snapshot.find((r) => r.id === id);
+    const av = row ? availabilityOf(row, settings, new Date()) : null;
+    return {
+      account: {
+        ...account,
+        usage: row ? usageOf(row) : null,
+        availability: av?.state ?? null,
+        freesAt: av && (av.state === "limit" || av.state === "resting") ? av.freesAt : null,
+        busy: locked.has(id),
+      },
+      recent,
+      orders,
+      limits: {
+        invitesPerHour: settings.maxInvitesPerAccountPerHour,
+        invitesPer24h: settings.maxInvitesPerAccountPerDay,
+        addsPer24h: settings.maxAddsPerAccount24h,
+        joinsPer24h: settings.maxJoinsPerAccount24h,
+        contactsPer24h: settings.maxContactImportsPerAccount24h,
+      },
+    };
   });
 
-  app.post("/import", async (req, reply) => {
+  const importLimit = rateLimit("import", 20, 60);
+
+  const runImport = async (req: FastifyRequest, items: ImportItem[], lines: number[] | undefined, parseErrors: ImportError[]) => {
+    if (items.length > SYNC_IMPORT_ROWS) {
+      // Big import: run in the background, the panel polls the progress
+      const jobId = randomBytes(8).toString("hex");
+      const key = importProgressKey(jobId);
+      await redis.set(key, JSON.stringify({ state: "running", total: items.length, done: 0 }), "EX", 3600);
+      void (async () => {
+        const res = await withImportLock(() =>
+          importAccounts(items, lines, (done) => redis.set(key, JSON.stringify({ state: "running", total: items.length, done }), "EX", 3600).then(() => undefined)),
+        ).catch((err) => {
+          req.log.error(err);
+          return undefined;
+        });
+        const errors = [...parseErrors, ...(res?.errors ?? [])].sort((a, b) => a.line - b.line).slice(0, 200);
+        const value =
+          res === null
+            ? { state: "failed", code: "IMPORT_BUSY" }
+            : res === undefined
+              ? { state: "failed", code: "INTERNAL" }
+              : { state: "done", total: items.length, done: items.length, ...res, ids: undefined, invalid: errors.length, errors };
+        await redis.set(key, JSON.stringify(value), "EX", 3600);
+        if (res) await audit(req, "account.import", { type: "account" }, { imported: res.imported, restored: res.restored, duplicates: res.duplicates });
+      })();
+      return { status: 202 as const, body: { jobId, total: items.length } };
+    }
+    const res = await withImportLock(() => importAccounts(items, lines));
+    if (!res) return { status: 409 as const, body: null };
+    const errors = [...parseErrors, ...res.errors].sort((a, b) => a.line - b.line).slice(0, 200);
+    await audit(req, "account.import", { type: "account" }, { imported: res.imported, restored: res.restored, duplicates: res.duplicates });
+    return { status: 200 as const, body: { ...res, invalid: errors.length, errors } };
+  };
+
+  app.post("/", { preHandler: importLimit }, async (req, reply) => {
+    const parsed = importAccountSchema.safeParse(req.body);
+    if (!parsed.success) return validationFail(reply, parsed.error);
+    const res = await runImport(req, [parsed.data], undefined, []);
+    if (res.status === 409 || !res.body) return fail(reply, 409, "IMPORT_BUSY");
+    const body = res.body as ImportResult;
+    if (body.invalid) return fail(reply, 400, "SESSION_INVALID", { errors: body.errors }, body.errors[0]?.reason);
+    if (!body.imported && !body.restored) return fail(reply, 409, "SESSION_DUPLICATE");
+    return { account: { id: body.ids[0] }, ...body };
+  });
+
+  app.post("/import", { preHandler: importLimit }, async (req, reply) => {
     const parsed = bulkImportAccountsSchema.safeParse(req.body);
     if (!parsed.success) {
-      return reply.code(400).send({ error: parsed.error.flatten() });
+      const tooMany = parsed.error.issues.some((i) => i.code === "too_big");
+      return tooMany ? fail(reply, 400, "TOO_MANY_ROWS", { max: MAX_IMPORT_ROWS }) : validationFail(reply, parsed.error);
     }
-    return importAccounts(parsed.data.items);
+    const res = await runImport(req, parsed.data.items, undefined, []);
+    if (res.status === 409) return fail(reply, 409, "IMPORT_BUSY");
+    return reply.code(res.status).send(res.body);
   });
 
-  app.post("/import-text", async (req, reply) => {
+  app.post("/import-text", { preHandler: importLimit }, async (req, reply) => {
     const body = req.body as { text?: string };
-    if (!body?.text?.trim()) return reply.code(400).send({ error: "text required" });
+    if (!body?.text?.trim()) return fail(reply, 400, "VALIDATION");
     const parsed = parseImportText(body.text);
+    if (parsed.items.length > MAX_IMPORT_ROWS) return fail(reply, 400, "TOO_MANY_ROWS", { max: MAX_IMPORT_ROWS });
     if (!parsed.items.length) {
-      return reply.code(400).send({ error: parsed.errors[0] ? `No valid rows (line ${parsed.errors[0].line}: ${parsed.errors[0].reason})` : "No valid rows" });
+      return fail(reply, 400, "SESSION_INVALID", { errors: parsed.errors.slice(0, 200) }, parsed.errors[0] ? `line ${parsed.errors[0].line}: ${parsed.errors[0].reason}` : undefined);
     }
-    const res = await importAccounts(parsed.items, parsed.lines);
-    const errors = [...parsed.errors, ...res.errors].sort((a, b) => a.line - b.line);
-    return { ...res, invalid: errors.length, errors: errors.slice(0, 20) };
+    const res = await runImport(req, parsed.items, parsed.lines, parsed.errors);
+    if (res.status === 409) return fail(reply, 409, "IMPORT_BUSY");
+    return reply.code(res.status).send(res.body);
+  });
+
+  app.get("/import/:jobId", async (req, reply) => {
+    const { jobId } = req.params as { jobId: string };
+    const raw = await redis.get(importProgressKey(jobId));
+    if (!raw) return fail(reply, 404, "NOT_FOUND");
+    return JSON.parse(raw);
   });
 
   app.post("/:id/health", async (req, reply) => {
@@ -284,22 +571,64 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
   app.post("/health-all", async (req) => {
     const body = (req.body || {}) as { status?: string };
     const accounts = await prisma.account.findMany({
-      where: body.status && ACCOUNT_STATUSES.includes(body.status) ? { status: body.status as never } : { status: { not: "DISABLED" } },
+      where: {
+        deletedAt: null,
+        ...(body.status && ACCOUNT_STATUSES.includes(body.status) ? { status: body.status as never } : { status: { not: "DISABLED" } }),
+      },
       select: { id: true },
     });
     await enqueueAccountHealth(accounts.map((a) => a.id));
+    await audit(req, "account.health_all", { type: "account" }, { queued: accounts.length });
     return { queued: accounts.length };
   });
 
-  /** Remove dead / banned sessions in one go */
-  app.post("/cleanup", async () => {
-    const res = await prisma.account.deleteMany({ where: { status: { in: ["DEAD_SESSION", "BANNED"] } } });
-    return { deleted: res.count };
+  /** Remove dead / banned sessions in one go (super admins). Busy ones are kept. */
+  app.post("/cleanup", { preHandler: app.requireSuperAdmin }, async (req) => {
+    const rows = await prisma.account.findMany({
+      where: { deletedAt: null, status: { in: ["DEAD_SESSION", "BANNED"] } },
+      select: { id: true },
+    });
+    const res = await softDelete(rows.map((r) => r.id));
+    await audit(req, "account.cleanup", { type: "account" }, { deleted: res.deleted, skipped: res.skipped.length });
+    return res;
+  });
+
+  app.post("/bulk", async (req, reply) => {
+    const parsed = bulkAccountsSchema.safeParse(req.body);
+    if (!parsed.success) return validationFail(reply, parsed.error);
+    const { ids, action, label } = parsed.data;
+    const live = await prisma.account.findMany({ where: { id: { in: ids }, deletedAt: null }, select: { id: true } });
+    const liveIds = live.map((a) => a.id);
+    let result: Record<string, unknown>;
+    if (action === "delete") {
+      if (req.user.role !== "SUPER_ADMIN") return fail(reply, 403, "SUPER_ADMIN_ONLY");
+      result = await softDelete(liveIds);
+    } else if (action === "disable") {
+      const r = await prisma.account.updateMany({ where: { id: { in: liveIds } }, data: { status: "DISABLED", statusReason: "Disabled by admin" } });
+      result = { updated: r.count };
+    } else if (action === "enable") {
+      const r = await prisma.account.updateMany({
+        where: { id: { in: liveIds }, status: "DISABLED" },
+        data: { status: "ACTIVE", statusReason: null, floodWaitUntil: null, coolingUntil: null },
+      });
+      await enqueueAccountHealth(liveIds);
+      result = { updated: r.count };
+    } else if (action === "label") {
+      const r = await prisma.account.updateMany({ where: { id: { in: liveIds } }, data: { label: label?.trim().slice(0, 100) || null } });
+      result = { updated: r.count };
+    } else {
+      await enqueueAccountHealth(liveIds);
+      result = { queued: liveIds.length };
+    }
+    await audit(req, `account.bulk_${action}`, { type: "account" }, { count: liveIds.length, ...(label !== undefined ? { label } : {}) });
+    return { ok: true, ...result };
   });
 
   app.patch("/:id", async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = (req.body || {}) as { label?: string | null; status?: string };
+    const exists = await prisma.account.count({ where: { id, deletedAt: null } });
+    if (!exists) return fail(reply, 404, "NOT_FOUND");
     const data: Prisma.AccountUpdateInput = {};
     if (body.label !== undefined) data.label = body.label?.trim().slice(0, 100) || null;
     if (body.status !== undefined) {
@@ -313,7 +642,7 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
         data.floodWaitUntil = null;
         data.coolingUntil = null;
       } else {
-        return reply.code(400).send({ error: "status must be ACTIVE or DISABLED" });
+        return fail(reply, 400, "VALIDATION", { fields: { status: "ACTIVE | DISABLED" } });
       }
     }
     const account = await prisma.account.update({
@@ -322,12 +651,19 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
       select: { id: true, phone: true, label: true, status: true, username: true },
     });
     if (body.status === "ACTIVE") await enqueueAccountHealth(id);
+    await audit(req, body.status ? `account.${body.status === "ACTIVE" ? "enable" : "disable"}` : "account.label", { type: "account", id }, {
+      ...(body.label !== undefined ? { label: data.label } : {}),
+    });
     return { account };
   });
 
-  app.delete("/:id", async (req) => {
+  app.delete("/:id", { preHandler: app.requireSuperAdmin }, async (req, reply) => {
     const { id } = req.params as { id: string };
-    await prisma.account.delete({ where: { id } });
+    const exists = await prisma.account.count({ where: { id, deletedAt: null } });
+    if (!exists) return fail(reply, 404, "NOT_FOUND");
+    const res = await softDelete([id]);
+    if (res.skipped.length) return fail(reply, 409, res.skipped[0].code);
+    await audit(req, "account.delete", { type: "account", id });
     return { ok: true };
   });
 };

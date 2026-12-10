@@ -11,6 +11,7 @@
  * and duplicates can be detected whatever format they were imported in.
  */
 
+import { createHash } from "node:crypto";
 /** Production DC addresses (teleproto switches to the live config after connecting). */
 export const DC_IPV4: Record<number, string> = {
   1: "149.154.175.53",
@@ -148,4 +149,9 @@ export function canonicalSession(input: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Duplicate-detection key of a session (stored as Account.sessionKey): sha256 of the canonical form. */
+export function sessionKeyOf(session: string): string {
+  return createHash("sha256").update(canonicalSession(session) ?? session.trim()).digest("hex");
 }

@@ -24,9 +24,8 @@ loadEnv();
 
 export const config = {
   redisUrl: process.env.REDIS_URL || "redis://127.0.0.1:6379",
-  /** Orders processed in parallel by this worker */
-  concurrency: Math.max(1, Number(process.env.WORKER_CONCURRENCY || 5)),
-  /** Accounts working in parallel on a single order */
+  /** Orders processed in parallel until the panel setting (orderConcurrency) is read */
+  concurrency: Math.max(1, Number(process.env.WORKER_CONCURRENCY || 20)),
   databaseUrl:
     process.env.DATABASE_URL ||
     "postgresql://gmp:gmp@localhost:5432/god_member_panel?schema=public",

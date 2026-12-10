@@ -101,7 +101,11 @@ export function isTransientError(info: TgErrorInfo): boolean {
   if (["TIMEOUT", "RPC_CALL_FAIL", "RPC_MCGET_FAIL", "INTERNAL", "WORKER_BUSY_TOO_LONG_RETRY", "MSG_WAIT_FAILED"].includes(info.code)) {
     return true;
   }
-  if (info.rpc != null && info.rpc >= 500) return true;
+  // -503 is Telegram's own "Timeout" answer
+  if (info.rpc != null && (info.rpc >= 500 || info.rpc === -503)) return true;
+  // An RPC error is Telegram's answer, not a network problem — its text may still say
+  // "connection" (CONNECTION_API_ID_INVALID…), so only look at the text of local errors
+  if (info.rpc != null) return false;
   return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|socket|proxy|timed? ?out|not connected|disconnected|connection/i.test(
     info.message,
   );
@@ -148,4 +152,28 @@ export const TG_ERROR_FA: Record<string, string> = {
   CONTACT_LIMIT: "سقف افزودن مخاطب پر شد",
   INVITE_ADMIN_ONLY: "در این گروه/کانال فقط ادمین‌ها می‌توانند عضو اضافه کنند",
   MAX_ATTEMPTS: "بعد از چند تلاش نتیجه‌ای نگرفت",
+  PREMIUM_REQUIRED: "فقط کاربران پریمیوم می‌توانند این کاربر را اضافه کنند",
+  USER_PRIVACY_RESTRICTED: "تنظیمات حریم خصوصی کاربر اجازه افزودن نمی‌دهد",
+  USER_NOT_MUTUAL_CONTACT: "کاربر فقط توسط مخاطبین متقابل اضافه می‌شود",
+  USER_ALREADY_PARTICIPANT: "کاربر از قبل عضو گروه است",
+  ALREADY_IN_GROUP: "کاربر از قبل عضو گروه است",
+  USERNAME_NOT_OCCUPIED: "این یوزرنیم وجود ندارد",
+  USERNAME_INVALID: "یوزرنیم نامعتبر است",
+  PHONE_NOT_ON_TELEGRAM: "این شماره در تلگرام نیست (یا مخفی است)",
+  PHONE_NUMBER_INVALID: "شماره نامعتبر است",
+  CHAT_MEMBER_ADD_FAILED: "تلگرام افزودن این کاربر را رد کرد",
+  USER_CHANNELS_TOO_MUCH: "کاربر در تعداد زیادی گروه عضو است",
+  USER_KICKED: "کاربر از این گروه اخراج شده است",
+  USER_BLOCKED: "کاربر مسدود است",
+  USER_BOT: "ربات‌ها قابل افزودن نیستند",
+  USER_DELETED: "اکانت کاربر حذف شده",
+  NOT_A_USER: "این یوزرنیم مال گروه یا کانال است",
+  CONNECTION_API_ID_INVALID: "api_id نامعتبر است",
+  API_ID_INVALID: "api_id نامعتبر است",
+  SLOWMODE_WAIT: "حالت آهسته گروه فعال است",
+  KNOWN_MEMBER: "قبلاً به همین گروه اضافه شده (حافظه)",
+  BLACKLISTED: "در لیست سیاه است",
+  KNOWN_PRIVACY: "قبلاً به خاطر حریم خصوصی رد شده (حافظه)",
+  KNOWN_INVALID: "قبلاً نامعتبر بوده (حافظه)",
+  DUPLICATE_SESSION: "سشن تکراری",
 };

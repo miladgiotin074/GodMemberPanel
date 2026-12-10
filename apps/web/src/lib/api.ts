@@ -1,3 +1,5 @@
+import { ERROR_FA } from "@gmp/shared/messages-fa";
+
 export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000";
 
 export type AdminSession = {
@@ -15,30 +17,44 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public status: number,
+    public code?: string,
+    public details?: { fields?: Record<string, string>; errors?: Array<{ line: number; reason: string }>; [k: string]: unknown },
   ) {
     super(message);
+  }
+  /** Field → message, for forms */
+  get fields() {
+    return this.details?.fields ?? {};
+  }
+}
+
+function safeStorage() {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
   }
 }
 
 export function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("gmp_token");
+  return safeStorage()?.getItem("gmp_token") ?? null;
 }
 
 export function setSession(session: AdminSession) {
-  localStorage.setItem("gmp_token", session.token);
-  localStorage.setItem("gmp_admin", JSON.stringify(session.admin));
+  const s = safeStorage();
+  s?.setItem("gmp_token", session.token);
+  s?.setItem("gmp_admin", JSON.stringify(session.admin));
 }
 
 export function clearSession() {
-  localStorage.removeItem("gmp_token");
-  localStorage.removeItem("gmp_admin");
-  localStorage.removeItem("gmp_init_data");
+  const s = safeStorage();
+  s?.removeItem("gmp_token");
+  s?.removeItem("gmp_admin");
+  s?.removeItem("gmp_init_data");
 }
 
 export function getStoredAdmin() {
-  if (typeof window === "undefined") return null;
-  const raw = localStorage.getItem("gmp_admin");
+  const raw = safeStorage()?.getItem("gmp_admin");
   if (!raw) return null;
   try {
     return JSON.parse(raw) as AdminSession["admin"];
@@ -47,11 +63,32 @@ export function getStoredAdmin() {
   }
 }
 
+/**
+ * Signed initData: from telegram-web-app.js, or — when that script failed to
+ * load (blocked network) — straight from the URL hash Telegram opens us with.
+ */
+export function getInitData(): string {
+  if (typeof window === "undefined") return "";
+  const fromSdk = window.Telegram?.WebApp?.initData;
+  if (fromSdk) return fromSdk;
+  try {
+    const hash = new URLSearchParams(window.location.hash.slice(1));
+    const raw = hash.get("tgWebAppData");
+    if (raw) {
+      safeStorage()?.setItem("gmp_init_data", raw);
+      return raw;
+    }
+    return safeStorage()?.getItem("gmp_init_data") ?? "";
+  } catch {
+    return "";
+  }
+}
+
 let reloginPromise: Promise<boolean> | null = null;
 
-/** Token expired: get a new one with the (fresh) Telegram initData — once, shared by parallel calls */
-async function relogin(): Promise<boolean> {
-  const initData = typeof window !== "undefined" ? window.Telegram?.WebApp?.initData : "";
+/** Token expired: get a new one with the Telegram initData — once, shared by parallel calls */
+export async function relogin(): Promise<boolean> {
+  const initData = getInitData();
   if (!initData) return false;
   reloginPromise ??= (async () => {
     try {
@@ -72,38 +109,47 @@ async function relogin(): Promise<boolean> {
   return reloginPromise;
 }
 
-type ApiOptions = Omit<RequestInit, "body"> & { body?: unknown; initData?: string; timeoutMs?: number };
+type ApiOptions = Omit<RequestInit, "body"> & { body?: unknown; timeoutMs?: number };
+
+export function authHeaders(extra?: HeadersInit) {
+  const headers = new Headers(extra || {});
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  else {
+    const initData = getInitData();
+    if (initData) headers.set("x-telegram-init-data", initData);
+  }
+  return headers;
+}
 
 export async function api<T = unknown>(path: string, options: ApiOptions = {}, retried = false): Promise<T> {
-  const { body, initData: explicitInit, timeoutMs = 30_000, ...init } = options;
-  const headers = new Headers(init.headers || {});
+  const { body, timeoutMs = 30_000, ...init } = options;
+  const headers = authHeaders(init.headers);
   // Only declare JSON when there is a body: Fastify rejects empty JSON bodies.
   if (body !== undefined) headers.set("Content-Type", "application/json");
 
-  const token = getToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const initData = explicitInit || (typeof window !== "undefined" ? window.Telegram?.WebApp?.initData || "" : "");
-  if (initData && !token) headers.set("x-telegram-init-data", initData);
-
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const outer = init.signal;
+  if (outer) outer.addEventListener("abort", () => controller.abort(), { once: true });
   let res: Response;
   try {
     res = await fetch(`${API_URL}${path}`, {
       ...init,
       headers,
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
-      signal: init.signal ?? controller.signal,
+      signal: controller.signal,
     });
   } catch (err) {
-    if ((err as Error)?.name === "AbortError") throw new ApiError("سرور دیر جواب داد. دوباره تلاش کنید.", 0);
-    throw new ApiError("اتصال به سرور برقرار نشد. اینترنت یا سرور را بررسی کنید.", 0);
+    if (outer?.aborted) throw err;
+    if ((err as Error)?.name === "AbortError") throw new ApiError(ERROR_FA.TIMEOUT, 0, "TIMEOUT");
+    throw new ApiError(ERROR_FA.NETWORK, 0, "NETWORK");
   } finally {
     clearTimeout(timer);
   }
 
   const newToken = res.headers.get("x-access-token");
-  if (newToken) localStorage.setItem("gmp_token", newToken);
+  if (newToken) safeStorage()?.setItem("gmp_token", newToken);
 
   if (res.status === 401 && !retried && (await relogin())) {
     return api<T>(path, options, true);
@@ -114,86 +160,17 @@ export async function api<T = unknown>(path: string, options: ApiOptions = {}, r
     if (res.status === 401 && typeof window !== "undefined") {
       window.dispatchEvent(new Event("gmp:unauthorized"));
     }
-    throw new ApiError(readableError(data, res.status), res.status);
+    throw toApiError(data, res.status);
   }
   return data as T;
 }
 
-const knownErrors: Record<string, string> = {
-  "No valid usernames or phone numbers found": "یوزرنیم یا شماره معتبری پیدا نشد",
-  "No available accounts in pool": "هیچ اکانت سالمی در استخر نیست (همه خاموش، بن یا سشن مرده هستند)",
-  "Invalid group link": "لینک گروه معتبر نیست",
-  "Not found": "پیدا نشد",
-  Unauthorized: "نشست شما منقضی شده؛ پنل را دوباره از ربات باز کنید",
-  "Invalid Telegram initData": "اعتبار ورود تلگرام منقضی شده؛ پنل را دوباره از ربات باز کنید",
-  "Not an admin": "شما ادمین این پنل نیستید",
-  Forbidden: "اجازه این کار را ندارید",
-  "text required": "متن خالی است",
-  "No valid rows": "ردیف معتبری پیدا نشد",
-  "Only SUPER_ADMIN can update settings": "فقط سوپرادمین می‌تواند تنظیمات را ذخیره کند",
-  "This session is already in the pool": "این سشن قبلاً اضافه شده است",
-  "Nothing left to retry": "هدفی برای تلاش مجدد باقی نمانده",
-  "Minimum invite delay cannot be larger than the maximum": "حداقل تأخیر دعوت نباید از حداکثر بیشتر باشد",
-  "Hourly limit cannot be larger than the daily limit": "سقف ساعتی نباید از سقف روزانه بیشتر باشد",
-  "You cannot demote or disable yourself": "نمی‌توانید خودتان را غیرفعال یا تنزل دهید",
-  "At least one active super admin is required": "حداقل یک سوپرادمین فعال لازم است",
-  "Cannot delete yourself": "نمی‌توانید خودتان را حذف کنید",
-  "Telegram ID must be numeric": "آیدی تلگرام باید عددی باشد",
-  "Already exists": "این مورد از قبل وجود دارد",
-  "Internal server error": "خطای داخلی سرور",
-  "Invalid JSON body": "درخواست نامعتبر",
-  "Account is busy in a running order": "این اکانت الان در یک سفارش در حال کار است؛ بعداً دوباره بررسی کنید",
-  "Account is frozen by Telegram": "این اکانت توسط تلگرام فریز شده است",
-  "Invalid session string": "سشن معتبر نیست",
-  "Session string is too short": "سشن کامل نیست (کوتاه است)",
-  "Session string contains invalid characters": "سشن کاراکتر نامعتبر دارد",
-  "Not a recognised session string": "قالب سشن شناخته نشد (GramJS، Telethon یا Pyrogram)",
-  "Unrecognised session layout": "قالب سشن شناخته نشد",
-  "Auth key is empty": "کلید سشن خالی است",
-  "Auth key has the wrong length": "کلید سشن ناقص است",
-  "Test-server sessions cannot be used": "سشن سرور آزمایشی قابل استفاده نیست",
-  "Bot sessions cannot invite users": "سشن ربات قابل استفاده نیست",
-  "api_hash must be 32 hex characters": "api_hash باید ۳۲ کاراکتر هگز باشد",
-};
-
-const fieldNames: Record<string, string> = {
-  groupLink: "لینک گروه",
-  targetsText: "لیست هدف",
-  maxAccounts: "تعداد اکانت",
-  sessionString: "سشن",
-  phone: "شماره",
-  host: "آدرس پروکسی",
-  port: "پورت",
-  apiId: "api_id",
-  apiHash: "api_hash",
-  telegramId: "آیدی تلگرام",
-  title: "عنوان",
-};
-
-function translate(message: string) {
-  if (knownErrors[message]) return knownErrors[message];
-  const rows = message.match(/^No valid rows \(line (\d+): (.+)\)$/);
-  if (rows) return `ردیف معتبری پیدا نشد (خط ${rows[1]}: ${knownErrors[rows[2]] ?? rows[2]})`;
-  if (message.startsWith("Connection failed (proxy?)")) return "اتصال به تلگرام برقرار نشد — پروکسی را بررسی کنید";
-  const m = message.match(/^Cannot (\w+) from (\w+)$/);
-  if (m) return `این کار در وضعیت فعلی سفارش (${m[2]}) ممکن نیست`;
-  return message || "خطا در ارتباط با سرور";
-}
-
-function readableError(data: unknown, status: number) {
-  const fallback = status >= 500 ? "خطای داخلی سرور" : "خطا در ارتباط با سرور";
-  if (!data || typeof data !== "object") return fallback;
-  const err = (data as { error?: unknown }).error;
-  if (typeof err === "string") return translate(err);
-  if (err && typeof err === "object") {
-    const flat = err as { formErrors?: string[]; fieldErrors?: Record<string, string[]> };
-    const fields = Object.entries(flat.fieldErrors || {}).flatMap(([key, msgs]) =>
-      (msgs || []).map((m) => `${fieldNames[key] || key}: ${translate(m)}`),
-    );
-    const parts = [...(flat.formErrors || []).map(translate), ...fields];
-    if (parts.length) return parts.join(" · ");
-  }
-  return fallback;
+export function toApiError(data: unknown, status: number) {
+  const body = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown; details?: unknown };
+  const code = typeof body.code === "string" ? body.code : undefined;
+  const fallback = status >= 500 ? ERROR_FA.INTERNAL : "خطا در ارتباط با سرور";
+  const message = (code && ERROR_FA[code]) || (typeof body.error === "string" && body.error) || fallback;
+  return new ApiError(message, status, code, body.details as ApiError["details"]);
 }
 
 export async function loginWithTelegram(initData: string) {
@@ -202,12 +179,30 @@ export async function loginWithTelegram(initData: string) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ initData }),
   }).catch(() => {
-    throw new ApiError("اتصال به سرور برقرار نشد. اینترنت یا سرور را بررسی کنید.", 0);
+    throw new ApiError(ERROR_FA.NETWORK, 0, "NETWORK");
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(readableError(data, res.status), res.status);
+  if (!res.ok) throw toApiError(data, res.status);
   setSession(data as AdminSession);
   return data as AdminSession;
+}
+
+/** CSV of an order: Telegram's own downloader when available, else a normal link. */
+export async function downloadOrderCsv(orderId: string) {
+  const { url } = await api<{ ticket: string; url: string }>(`/api/orders/${orderId}/export-ticket`, { method: "POST" });
+  const full = `${API_URL}${url}`;
+  const tg = window.Telegram?.WebApp;
+  if (tg?.downloadFile && tg.isVersionAtLeast?.("8.0")) {
+    tg.downloadFile({ url: full, file_name: `order-${orderId}.csv` });
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = full;
+  a.download = `order-${orderId}.csv`;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 type TelegramButton = {
@@ -238,6 +233,9 @@ declare global {
         disableClosingConfirmation?: () => void;
         openTelegramLink?: (url: string) => void;
         showConfirm?: (message: string, cb: (ok: boolean) => void) => void;
+        downloadFile?: (params: { url: string; file_name: string }, cb?: (ok: boolean) => void) => void;
+        onEvent?: (event: string, cb: () => void) => void;
+        offEvent?: (event: string, cb: () => void) => void;
         themeParams: Record<string, string>;
         colorScheme: "light" | "dark";
         BackButton?: TelegramButton;

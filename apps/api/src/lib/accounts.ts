@@ -1,5 +1,6 @@
-import { findAvailableAccounts, perAccountCapacity, prisma } from "@gmp/db";
-import { accountFailureStatus, isTransientError, statusAfterHealthyCheck, TG_ERROR_FA, tgError } from "@gmp/shared";
+import { availabilityOf, findAvailableAccounts, getPoolSnapshot, perAccountCapacity, prisma, USABLE_ACCOUNT_STATUSES } from "@gmp/db";
+import { accountFailureStatus, isTransientError, LOCK_KEYS, LOCK_TTL, statusAfterHealthyCheck, TG_ERROR_FA, tgError } from "@gmp/shared";
+import { redis } from "./redis";
 import { getFreezeInfo, phoneOf } from "@gmp/shared/mtproto";
 import { withAccountLock, withMtClient } from "./teleproto";
 import { getSettings } from "./settings";
@@ -14,7 +15,7 @@ import { getSettings } from "./settings";
  */
 export async function healthCheckAccount(accountId: string) {
   const account = await prisma.account.findUnique({ where: { id: accountId } });
-  if (!account) throw Object.assign(new Error("Not found"), { statusCode: 404 });
+  if (!account || account.deletedAt) throw Object.assign(new Error("Not found"), { statusCode: 404, code: "NOT_FOUND" });
 
   const now = new Date();
   const result = await withAccountLock(accountId, async () => {
@@ -61,21 +62,46 @@ export async function healthCheckAccount(accountId: string) {
   return result;
 }
 
-/** Accounts that can start inviting right now (status, cooldowns and every rolling limit). */
+/** Pool usage snapshot, shared with the worker through Redis (~15 s old at most). */
+export const poolSnapshot = () => getPoolSnapshot(prisma, redis, LOCK_TTL.poolSnapshotSec);
+
+/** Accounts whose lock is held (busy in an order, a health check or a leave). */
+export async function lockedAccounts(ids: string[]) {
+  const busy = new Set<string>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const pipe = redis.pipeline();
+    for (const id of chunk) pipe.exists(LOCK_KEYS.account(id));
+    const res = (await pipe.exec()) ?? [];
+    res.forEach(([err, n], j) => {
+      if (!err && Number(n) > 0) busy.add(chunk[j]);
+    });
+  }
+  return busy;
+}
+
+/** Accounts that can start inviting right now (status, cooldowns, rolling limits, not busy). */
 export async function pickAccountsForOrder(limit: number, excludeIds: string[] = []) {
   const settings = await getSettings();
-  return findAvailableAccounts(prisma, settings, { limit, excludeIds, needsJoin: true });
+  return findAvailableAccounts(prisma, settings, {
+    limit,
+    excludeIds,
+    needsJoin: true,
+    snapshot: await poolSnapshot(),
+    isLocked: lockedAccounts,
+  });
 }
 
-/** Count of accounts that could start inviting right now. */
+/** Count of accounts that could start inviting right now (no cap). */
 export async function countAvailableAccounts() {
   const settings = await getSettings();
-  return (await pickAccountsForOrder(Math.max(settings.maxAccountsPerOrder, 1000))).length;
+  const now = new Date();
+  return (await poolSnapshot()).filter((r) => availabilityOf(r, settings, now).state === "ready").length;
 }
 
-/** Any account that could ever work again (not dead / banned / disabled)? */
+/** Any account that could ever work again (not dead / banned / disabled / deleted)? */
 export async function hasUsableAccounts() {
-  return (await prisma.account.count({ where: { status: { in: ["ACTIVE", "COOLING", "FLOOD_WAIT"] } } })) > 0;
+  return (await prisma.account.count({ where: { status: { in: USABLE_ACCOUNT_STATUSES as never }, deletedAt: null } })) > 0;
 }
 
 /**
@@ -83,7 +109,12 @@ export async function hasUsableAccounts() {
  * work at once — one account handles up to its limit, more only join in when
  * the workload is bigger. The worker attaches more later when these run out.
  */
-export function accountsWantedFor(pending: number, settings: Awaited<ReturnType<typeof getSettings>>, budget: number) {
-  const parallel = Math.max(1, Math.min(settings.parallelAccountsPerOrder, settings.maxConcurrentAccountsGlobal));
+export function accountsWantedFor(
+  pending: number,
+  settings: Awaited<ReturnType<typeof getSettings>>,
+  budget: number,
+  parallelOverride?: number | null,
+) {
+  const parallel = Math.max(1, Math.min(parallelOverride ?? settings.parallelAccountsPerOrder, settings.maxConcurrentAccountsGlobal));
   return Math.max(1, Math.min(parallel, budget, Math.ceil(pending / perAccountCapacity(settings))));
 }

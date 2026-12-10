@@ -51,11 +51,13 @@ function cleanBotToken(raw: string): string {
 
 export const config = {
   port: Number(process.env.API_PORT || 4000),
-  host: process.env.API_HOST || "0.0.0.0",
+  // Behind nginx: only reachable from the machine itself
+  host: process.env.API_HOST || "127.0.0.1",
   jwtSecret: required("JWT_SECRET", "dev-secret-change-me"),
   corsOrigin: required("CORS_ORIGIN", "http://localhost:3000"),
   publicApiUrl: required("PUBLIC_API_URL", "http://localhost:4000"),
   publicWebUrl: required("PUBLIC_WEB_URL", "http://localhost:3000"),
+  isProduction: process.env.NODE_ENV === "production",
   databaseUrl: required(
     "DATABASE_URL",
     "postgresql://gmp:gmp@localhost:5432/god_member_panel?schema=public",
@@ -74,3 +76,14 @@ export const config = {
   proxyUsername: process.env.PROXY_USERNAME || "",
   proxyPassword: process.env.PROXY_PASSWORD || "",
 };
+
+export const DEFAULT_JWT_SECRET = "dev-secret-change-me";
+
+/** Origins allowed to call the API from a browser: the panel URL (+ CORS_ORIGIN, comma separated). */
+export function allowedOrigins() {
+  const list = [config.publicWebUrl, ...config.corsOrigin.split(",")]
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+  if (!config.isProduction) list.push("http://localhost:3000", "http://127.0.0.1:3000");
+  return [...new Set(list)];
+}

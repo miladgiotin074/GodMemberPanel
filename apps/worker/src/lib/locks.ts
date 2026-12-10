@@ -51,7 +51,7 @@ async function release(redis: Redis, key: string, token: string) {
   await redis.eval(RELEASE_LUA, 1, key, token);
 }
 
-/** Redis SET NX lock — prevents two workers using the same account simultaneously */
+/** Redis SET NX lock — prevents two workers using the same account simultaneously. renew → false = lost */
 export const acquireAccountLock = (redis: Redis, accountId: string, ttlSec = LOCK_TTL.accountSec) =>
   acquire(redis, LOCK_KEYS.account(accountId), ttlSec);
 export const renewAccountLock = (redis: Redis, accountId: string, token: string, ttlSec = LOCK_TTL.accountSec) =>
@@ -82,9 +82,25 @@ export async function tryAcquireGlobalSlot(redis: Redis, maxSlots: number): Prom
   return ok === 1 ? token : null;
 }
 
+/** false = the slot expired meanwhile (someone else may have taken it) */
 export async function renewGlobalSlot(redis: Redis, token: string) {
   const ttlMs = LOCK_TTL.globalSlotSec * 1000;
-  await redis.eval(SEM_RENEW_LUA, 1, LOCK_KEYS.globalSlots, token, String(Date.now() + ttlMs), String(ttlMs));
+  return (await redis.eval(SEM_RENEW_LUA, 1, LOCK_KEYS.globalSlots, token, String(Date.now() + ttlMs), String(ttlMs))) === 1;
+}
+
+/** Accounts whose lock is held right now (busy in an order, a health check or a leave). */
+export async function lockedAccounts(redis: Redis, ids: string[]) {
+  const busy = new Set<string>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const pipe = redis.pipeline();
+    for (const id of chunk) pipe.exists(LOCK_KEYS.account(id));
+    const res = (await pipe.exec()) ?? [];
+    res.forEach(([err, n], j) => {
+      if (!err && Number(n) > 0) busy.add(chunk[j]);
+    });
+  }
+  return busy;
 }
 
 export async function releaseGlobalSlot(redis: Redis, token: string) {

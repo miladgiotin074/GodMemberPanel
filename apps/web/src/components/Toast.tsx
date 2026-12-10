@@ -38,7 +38,8 @@ export function Toaster() {
   return (
     <div
       className="pointer-events-none fixed inset-x-0 z-[60] mx-auto flex max-w-lg flex-col gap-2 px-4"
-      style={{ bottom: "calc(var(--nav-h) + var(--safe-b) + 16px)" }}
+      // At the top: never hidden behind the sticky action bar or the keyboard
+      style={{ top: "calc(var(--bar-h) + var(--safe-t) + 8px)" }}
       role="status"
       aria-live="polite"
     >

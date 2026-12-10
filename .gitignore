@@ -13,3 +13,8 @@ tmp/
 prisma/*.db
 .npm-cache/
 apps/web/.env.local
+.next-a/
+.next-b/
+apps/web/.next-current
+apps/web/.next-built
+backups/

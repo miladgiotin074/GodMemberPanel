@@ -1,7 +1,7 @@
 import { prisma } from "@gmp/db";
-import { accountFailureStatus, statusAfterHealthyCheck, TG_ERROR_FA, tgError } from "@gmp/shared";
+import { accountFailureStatus, LOCK_KEYS, statusAfterHealthyCheck, TG_ERROR_FA, tgError } from "@gmp/shared";
 import { closeMtClient, connectAccount, createMtClient, getFreezeInfo, phoneOf } from "../lib/teleproto";
-import { acquireAccountLock, releaseAccountLock } from "../lib/locks";
+import { acquireAccountLock, releaseAccountLock, renewAccountLock } from "../lib/locks";
 import { redis } from "../lib/redis";
 
 /**
@@ -13,11 +13,12 @@ import { redis } from "../lib/redis";
  */
 export async function processAccountHealth(accountId: string) {
   const account = await prisma.account.findUnique({ where: { id: accountId } });
-  if (!account) return;
+  if (!account || account.deletedAt) return;
 
   const lock = await acquireAccountLock(redis, accountId);
   if (!lock) return;
 
+  const renew = setInterval(() => void renewAccountLock(redis, accountId, lock).catch(() => undefined), 30_000);
   const now = new Date();
   let client: Awaited<ReturnType<typeof createMtClient>> | null = null;
   try {
@@ -41,9 +42,26 @@ export async function processAccountHealth(accountId: string) {
         lastHealthAt: now,
       },
     });
+    if (freeze.frozen && account.status !== "BANNED") {
+      await redis
+        .rpush(
+          LOCK_KEYS.accountsLost,
+          JSON.stringify({ id: accountId, name: account.phone || account.username || accountId.slice(0, 8), status: "BANNED", reason: "ACCOUNT_FROZEN" }),
+        )
+        .catch(() => undefined);
+    }
   } catch (err) {
     const info = tgError(err);
     const failure = accountFailureStatus(info);
+    // Report an account once, when it goes bad (not on every later check)
+    if (failure && account.status !== failure) {
+      await redis
+        .rpush(
+          LOCK_KEYS.accountsLost,
+          JSON.stringify({ id: accountId, name: account.phone || account.username || accountId.slice(0, 8), status: failure, reason: info.code }),
+        )
+        .catch(() => undefined);
+    }
     await prisma.account.update({
       where: { id: accountId },
       data: {
@@ -53,6 +71,7 @@ export async function processAccountHealth(accountId: string) {
       },
     });
   } finally {
+    clearInterval(renew);
     await closeMtClient(client);
     await releaseAccountLock(redis, accountId, lock).catch(() => undefined);
   }

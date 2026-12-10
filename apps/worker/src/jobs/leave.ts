@@ -1,25 +1,34 @@
 import { prisma } from "@gmp/db";
-import { accountFailureStatus, TG_ERROR_FA, tgError, type LeaveGroupJobPayload } from "@gmp/shared";
+import { accountFailureStatus, LOCK_KEYS, TG_ERROR_FA, tgError, type LeaveGroupJobPayload } from "@gmp/shared";
 import { closeMtClient, connectAccount, createMtClient } from "../lib/teleproto";
-import { acquireAccountLock, releaseAccountLock } from "../lib/locks";
+import { acquireAccountLock, releaseAccountLock, renewAccountLock } from "../lib/locks";
 import { redis } from "../lib/redis";
-import { findMemberGroup, leaveGroup } from "../engine/group";
+import { findGroupInDialogs, findMemberGroup, leaveByRef, leaveGroup, type GroupEntity } from "../engine/group";
 import { logOrder } from "../lib/progress";
 
-class RetryLater extends Error {}
+export class RetryLater extends Error {}
+
+/** Answers that prove the account is not in the group (any more) */
+const NOT_INSIDE_CODES = new Set(["USER_NOT_PARTICIPANT", "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID"]);
 
 /**
  * Take an account out of an order's group when its own leave right after its
- * turn did not go through (or the order was cancelled / deleted). Throws
- * RetryLater (BullMQ backs off and retries) while the account is busy or
- * Telegram is unreachable. Holding the account lock means it is not inviting.
+ * turn did not go through (or the order was cancelled / deleted). Uses the
+ * stored group identity, so a revoked invite link does not matter. Throws
+ * RetryLater (BullMQ backs off, up to ~30 min between tries) while the account
+ * is busy or Telegram is unreachable.
  */
-export async function processLeaveGroup({ accountId, orderId, groupLink }: LeaveGroupJobPayload) {
-  const order = await prisma.order.findUnique({ where: { id: orderId }, select: { id: true } });
+export async function processLeaveGroup({ accountId, orderId, groupLink, groupRef, accessHash: jobHash }: LeaveGroupJobPayload) {
+  const order = await prisma.order.findUnique({ where: { id: orderId }, select: { id: true, groupRef: true } });
+  let accessHash: string | null = jobHash ?? null;
   if (order) {
     // Already out (left by the worker), or a group the account was in before the order
-    const oa = await prisma.orderAccount.findFirst({ where: { orderId, accountId }, select: { leftAt: true, joinedByUs: true } });
+    const oa = await prisma.orderAccount.findFirst({
+      where: { orderId, accountId },
+      select: { leftAt: true, joinedByUs: true, groupAccessHash: true },
+    });
     if (!oa || oa.leftAt || !oa.joinedByUs) return;
+    accessHash = oa.groupAccessHash ?? accessHash;
   }
 
   const account = await prisma.account.findUnique({ where: { id: accountId } });
@@ -28,34 +37,68 @@ export async function processLeaveGroup({ accountId, orderId, groupLink }: Leave
   const lock = await acquireAccountLock(redis, accountId);
   if (!lock) throw new RetryLater("Account is busy");
 
+  const renew = setInterval(() => void renewAccountLock(redis, accountId, lock).catch(() => undefined), 30_000);
+  // orderId is a collection id for collector accounts
+  const markLeft = async () => {
+    await prisma.orderAccount.updateMany({ where: { orderId, accountId }, data: { leftAt: new Date() } });
+    await prisma.collection.updateMany({ where: { id: orderId, accountId }, data: { leftAt: new Date() } });
+  };
   let client: Awaited<ReturnType<typeof createMtClient>> | null = null;
   try {
     client = await createMtClient(account);
     await connectAccount(client);
-    const entity = await findMemberGroup(client, groupLink);
-    if (entity) await leaveGroup(client, entity);
-    await prisma.orderAccount.updateMany({ where: { orderId, accountId }, data: { leftAt: new Date() } });
-    if (entity && order) {
-      await logOrder(orderId, `${account.phone || account.username || accountId.slice(0, 8)} از گروه خارج شد`).catch(() => undefined);
+    const ref = order?.groupRef ?? groupRef ?? null;
+    let left = false;
+    if (ref && (ref.startsWith("chat:") || accessHash)) {
+      await leaveByRef(client, ref, accessHash);
+      left = true;
+    } else {
+      // Older rows: by the link, or — when the link no longer works — among the account's chats
+      let entity: GroupEntity | null = null;
+      try {
+        entity = await findMemberGroup(client, groupLink);
+      } catch (err) {
+        if (!ref) throw err;
+      }
+      if (!entity && ref) entity = await findGroupInDialogs(client, ref);
+      if (entity) {
+        await leaveGroup(client, entity);
+        left = true;
+      }
+    }
+    await markLeft();
+    if (left && order) {
+      await logOrder(orderId, `${account.phone || account.username || accountId.slice(0, 8)} از گروه خارج شد`);
     }
   } catch (err) {
+    if (err instanceof RetryLater) throw err;
     const info = tgError(err);
     const dead = accountFailureStatus(info);
     if (dead) {
-      await prisma.account.update({
-        where: { id: accountId },
-        data: { status: dead, statusReason: `${info.code}: ${TG_ERROR_FA[info.code] ?? info.message}`.slice(0, 500) },
-      });
+      const reason = `${info.code}: ${TG_ERROR_FA[info.code] ?? info.message}`.slice(0, 500);
+      await prisma.account.update({ where: { id: accountId }, data: { status: dead, statusReason: reason } });
+      await redis
+        .rpush(
+          LOCK_KEYS.accountsLost,
+          JSON.stringify({ id: accountId, name: account.phone || account.username || accountId.slice(0, 8), status: dead, reason }),
+        )
+        .catch(() => undefined);
       return;
     }
-    // Group gone / link revoked / banned from it: nothing left to leave
-    if (["INVITE_HASH_EXPIRED", "INVITE_HASH_INVALID", "USERNAME_NOT_OCCUPIED", "CHANNEL_PRIVATE", "LINK_INVALID", "CHANNEL_INVALID"].includes(info.code)) {
-      await prisma.orderAccount.updateMany({ where: { orderId, accountId }, data: { leftAt: new Date() } });
+    // Telegram confirms the account is not inside (kicked, banned, group gone)
+    if (NOT_INSIDE_CODES.has(info.code)) {
+      await markLeft();
       return;
     }
     throw new RetryLater(`${info.code}: ${info.message}`);
   } finally {
+    clearInterval(renew);
     await closeMtClient(client);
     await releaseAccountLock(redis, accountId, lock).catch(() => undefined);
   }
+}
+
+/** 1, 2, 4 … minutes, capped at 30 minutes between tries (20 tries ≈ 8 hours). */
+export function leaveBackoff(attemptsMade: number) {
+  return Math.min(60_000 * 2 ** Math.max(0, attemptsMade - 1), 30 * 60_000);
 }

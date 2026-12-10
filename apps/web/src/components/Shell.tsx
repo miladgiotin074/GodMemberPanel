@@ -2,9 +2,12 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, type ReactNode } from "react";
-import { faNum } from "@/lib/format";
+import { useCallback, useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { ORDER_STATUS_FA, SKIP_REASON_FA, WAIT_FA } from "@gmp/shared/messages-fa";
+import { faNum, setPanelTimezone } from "@/lib/format";
+import { useApi } from "@/hooks/useApi";
 import { Toaster } from "./Toast";
+import { TG_ERROR_FA } from "@gmp/shared/tg-errors";
 
 export { faNum };
 
@@ -22,16 +25,13 @@ const titles: Record<string, string> = {
   "/accounts": "اکانت‌ها",
   "/settings": "تنظیمات",
   "/admins": "ادمین‌ها",
+  "/memory": "لیست سیاه و حافظه",
+  "/audit": "گزارش کارهای ادمین‌ها",
+  "/collect": "جمع‌آوری هدف از گروه",
 };
 
 export const statusLabel: Record<string, string> = {
-  RUNNING: "در حال اجرا",
-  QUEUED: "در صف",
-  COMPLETED: "تمام شد",
-  FAILED: "ناموفق",
-  PAUSED: "متوقف",
-  CANCELLED: "لغو شد",
-  PENDING: "در انتظار",
+  ...ORDER_STATUS_FA,
   CLAIMED: "در حال انجام",
   ACTIVE: "فعال",
   FLOOD_WAIT: "فلود",
@@ -40,8 +40,8 @@ export const statusLabel: Record<string, string> = {
   DEAD_SESSION: "سشن مرده",
   DISABLED: "خاموش",
   SKIPPED: "رد شده",
-  SUCCESS: "موفق",
-  ALREADY_MEMBER: "عضو بوده",
+  SUCCESS: "اضافه شد",
+  ALREADY_MEMBER: "از قبل عضو",
   PRIVACY: "حریم خصوصی",
   INVALID: "نامعتبر",
   FLOOD: "فلود",
@@ -86,6 +86,9 @@ export const reasonLabel: Record<string, string> = {
 export function reasonText(code?: string | null) {
   if (!code) return "";
   if (reasonLabel[code]) return reasonLabel[code];
+  if (TG_ERROR_FA[code]) return TG_ERROR_FA[code];
+  if (SKIP_REASON_FA[code]) return SKIP_REASON_FA[code];
+  if (code.startsWith("STREAK")) return SKIP_REASON_FA.STREAK;
   if (code.startsWith("NO_INVITE_RIGHTS")) return "اجازه دعوت در گروه ندارد";
   if (code.startsWith("JOIN_FAILED")) return `عضویت ناموفق (${code.split(":")[1]?.trim() || "?"})`;
   return code;
@@ -106,11 +109,42 @@ export function haptic(kind: "light" | "medium" | "success" | "error" | "warning
 function titleFor(path: string) {
   if (titles[path]) return titles[path];
   if (path.startsWith("/orders/")) return "جزئیات سفارش";
+  if (path.startsWith("/collect/")) return "جمع‌آوری";
   return "God Member";
 }
 
 function isTabRoot(path: string) {
   return path === "/" || path === "/orders" || path === "/accounts" || path === "/settings";
+}
+
+/**
+ * Open sheets / dialogs register their close handler here: Telegram's back
+ * button (and Android back) closes the top one first, then navigates.
+ */
+const backStack: Array<{ id: number; close: () => void }> = [];
+const backListeners = new Set<() => void>();
+let backSeq = 0;
+function notifyBack() {
+  backListeners.forEach((fn) => fn());
+}
+function subscribeBack(fn: () => void) {
+  backListeners.add(fn);
+  return () => backListeners.delete(fn);
+}
+export function useBackLayer(open: boolean, close: () => void) {
+  const cb = useRef(close);
+  cb.current = close;
+  useEffect(() => {
+    if (!open) return;
+    const id = ++backSeq;
+    backStack.push({ id, close: () => cb.current() });
+    notifyBack();
+    return () => {
+      const i = backStack.findIndex((l) => l.id === id);
+      if (i >= 0) backStack.splice(i, 1);
+      notifyBack();
+    };
+  }, [open]);
 }
 
 function useTelegramBackButton(visible: boolean, onBack: () => void) {
@@ -146,14 +180,53 @@ export function Shell({ children, adminName }: { children: ReactNode; adminName?
   const goBack = useCallback(() => {
     haptic("light");
     if (window.history.length > 1) router.back();
-    else router.push(pathname.startsWith("/orders/") ? "/orders" : "/");
+    else router.push(pathname.startsWith("/orders/") ? "/orders" : pathname.startsWith("/collect/") ? "/collect" : "/");
   }, [router, pathname]);
 
-  useTelegramBackButton(!root, goBack);
+  const layers = useSyncExternalStore(subscribeBack, () => backStack.length, () => 0);
+  const onBack = useCallback(() => {
+    const top = backStack[backStack.length - 1];
+    if (top) {
+      haptic("light");
+      top.close();
+    } else goBack();
+  }, [goBack]);
+  useTelegramBackButton(!root || layers > 0, onBack);
 
-  // Scroll to top on tab change
+  // All times in the panel follow the time zone of the settings
+  const { data: settingsData } = useApi<{ settings: { timezone?: string } }>("/api/settings");
+  useEffect(() => setPanelTimezone(settingsData?.settings?.timezone), [settingsData]);
+
+  // Reopened from the minimized state: refresh what is on screen
   useEffect(() => {
-    window.scrollTo({ top: 0 });
+    const tg = window.Telegram?.WebApp;
+    const onActivated = () => document.dispatchEvent(new Event("visibilitychange"));
+    tg?.onEvent?.("activated", onActivated);
+    return () => tg?.offEvent?.("activated", onActivated);
+  }, []);
+
+  // Keep the scroll position per page (back from a detail returns to the same spot)
+  useEffect(() => {
+    const key = `gmp:scroll:${pathname}`;
+    let y = 0;
+    try {
+      y = Number(sessionStorage.getItem(key)) || 0;
+    } catch {
+      /* private mode */
+    }
+    requestAnimationFrame(() => window.scrollTo({ top: y }));
+    const save = () => {
+      try {
+        sessionStorage.setItem(key, String(window.scrollY));
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener("scroll", save, { passive: true });
+    return () => {
+      save();
+      window.removeEventListener("scroll", save);
+    };
   }, [pathname]);
 
   return (
@@ -231,7 +304,7 @@ export function Shell({ children, adminName }: { children: ReactNode; adminName?
             const active =
               tab.href === "/"
                 ? pathname === "/"
-                : pathname === tab.href || pathname.startsWith(`${tab.href}/`) || (tab.href === "/settings" && pathname === "/admins");
+                : pathname === tab.href || pathname.startsWith(`${tab.href}/`) || (tab.href === "/orders" && pathname.startsWith("/collect")) || (tab.href === "/settings" && ["/admins", "/memory", "/audit"].includes(pathname));
             const Icon = tab.icon;
             return (
               <Link
@@ -373,7 +446,7 @@ export function Input({ invalid, ...props }: React.InputHTMLAttributes<HTMLInput
   );
 }
 
-export function TextArea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
+export function TextArea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { ref?: React.Ref<HTMLTextAreaElement> }) {
   return (
     <textarea
       {...props}
@@ -419,6 +492,7 @@ export function Field({
 const badgeTone: Record<string, string> = {
   RUNNING: "bg-sky-400/15 text-sky-300",
   QUEUED: "bg-violet-400/15 text-violet-300",
+  SCHEDULED: "bg-indigo-400/15 text-indigo-300",
   CLAIMED: "bg-violet-400/15 text-violet-300",
   COMPLETED: "bg-emerald-400/15 text-emerald-300",
   SUCCESS: "bg-emerald-400/15 text-emerald-300",
@@ -484,15 +558,18 @@ export function Progress({
   );
 }
 
-export function orderProgress(o: { totalTargets: number; successCount: number; failedCount: number; skippedCount: number }) {
+/** done = added + already members + failed + skipped */
+export function orderProgress(o: { totalTargets: number; successCount: number; memberCount?: number | null; failedCount: number; skippedCount: number }) {
   const t = o.totalTargets || 0;
   const pct = (n: number) => (t ? (n / t) * 100 : 0);
-  const done = o.successCount + o.failedCount + o.skippedCount;
+  const members = o.memberCount ?? 0;
+  const done = o.successCount + members + o.failedCount + o.skippedCount;
   return {
     done,
     pct: t ? Math.min(100, Math.round((done / t) * 100)) : 0,
     segments: [
       { value: pct(o.successCount), color: "var(--accent)" },
+      { value: pct(members), color: "var(--info)" },
       { value: pct(o.failedCount), color: "var(--danger)" },
       { value: pct(o.skippedCount), color: "var(--warn)" },
     ],
@@ -639,6 +716,7 @@ export function StickyBar({ children }: { children: ReactNode }) {
 function useModal(open: boolean, onClose: () => void) {
   const cb = useRef(onClose);
   cb.current = onClose;
+  useBackLayer(open, onClose);
   useEffect(() => {
     if (!open) return;
     const prev = document.body.style.overflow;
@@ -835,4 +913,9 @@ function InboxIcon() {
       <path d="M4 6h16l1 7v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-6l1-7Z" />
     </svg>
   );
+}
+
+/** Why a live order waits: "منتظر آزاد شدن سهمیه اکانت‌ها — تا ۱۴:۳۰" */
+export function waitText(code?: string | null) {
+  return code ? WAIT_FA[code] ?? code : "";
 }

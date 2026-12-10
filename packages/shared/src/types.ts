@@ -13,7 +13,8 @@ export type OrderStatus =
   | "PAUSED"
   | "COMPLETED"
   | "FAILED"
-  | "CANCELLED";
+  | "CANCELLED"
+  | "SCHEDULED";
 
 export type TargetKind = "USERNAME" | "PHONE";
 
@@ -37,47 +38,62 @@ export interface ProxySettings {
   password?: string | null;
 }
 
-export interface RateLimitSettings {
-  inviteDelayMinMs: number;
-  inviteDelayMaxMs: number;
-  joinDelayMs: number;
-  leaveDelayMs: number;
-  accountSwitchDelayMs: number;
-  maxInvitesPerAccountPerHour: number;
-  maxInvitesPerAccountPerDay: number;
-  maxAddsPerAccount24h: number;
-  maxJoinsPerAccount24h: number;
-  parallelAccountsPerOrder: number;
-  leaveAfterOrder: boolean;
-  maxConcurrentAccountsGlobal: number;
-  maxAccountsPerOrder: number;
-  floodSleepThresholdSec: number;
-  floodCooldownMultiplier: number;
-  peerFloodDisableHours: number;
-  maxJoinRetries: number;
-}
-
 export interface TelegramApiSettings {
   apiId: number;
   apiHash: string;
 }
 
-export interface PanelSettings extends ProxySettings, RateLimitSettings, TelegramApiSettings {
-  id: number;
-}
+/** Why a live order is not inviting right now (Order.waitCode). */
+export type WaitCode =
+  | "QUOTA"
+  | "BUSY"
+  | "NETWORK"
+  | "IDLE"
+  | "SCHEDULED"
+  | "HOURS"
+  | "DAILY_CAP"
+  | "BREAKER"
+  | "POOL_BREAKER"
+  | "CONTACTS_LIMIT"
+  | "DB"
+  | "ERROR";
 
 export interface OrderProgressEvent {
   orderId: string;
   status: OrderStatus;
   successCount: number;
+  memberCount: number;
   failedCount: number;
   skippedCount: number;
   totalTargets: number;
+  waitCode?: string | null;
+  waitUntil?: string | null;
   message?: string;
   at: string;
 }
 
-/** Order states from which the worker may (re)start processing */
+/** Order states from which the worker may (re)start processing (pause / cancel apply to these) */
 export const RUNNABLE_ORDER_STATUSES: OrderStatus[] = ["PENDING", "QUEUED", "RUNNING"];
+/** Runnable plus waiting for its start time — "live" in the panel and for the reconciler */
+export const LIVE_ORDER_STATUSES: OrderStatus[] = ["PENDING", "QUEUED", "RUNNING", "SCHEDULED"];
 /** Order states that are final */
 export const TERMINAL_ORDER_STATUSES: OrderStatus[] = ["COMPLETED", "FAILED", "CANCELLED"];
+
+/** Target statuses that are finished results */
+export const DONE_TARGET_STATUSES: InviteResultStatus[] = [
+  "SUCCESS",
+  "ALREADY_MEMBER",
+  "PRIVACY",
+  "INVALID",
+  "FLOOD",
+  "SKIPPED",
+  "FAILED",
+];
+
+/** Targets counted as "failed" in Order.failedCount */
+export const FAILED_TARGET_STATUSES: InviteResultStatus[] = ["PRIVACY", "INVALID", "FLOOD", "FAILED"];
+
+/** done = success + already members + failed + skipped */
+export function orderDone(o: { successCount: number; memberCount?: number | null; failedCount: number; skippedCount: number }) {
+  return o.successCount + (o.memberCount ?? 0) + o.failedCount + o.skippedCount;
+}

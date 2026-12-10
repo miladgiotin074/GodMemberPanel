@@ -1,3 +1,4 @@
+import bigInt from "big-integer";
 import { isTransientError, tgError } from "@gmp/shared";
 import { Api, mtCall, type TelegramClient } from "../lib/teleproto";
 import { parseGroupLink, sleep } from "../lib/utils";
@@ -47,7 +48,7 @@ type JoinState = { sent: boolean };
 
 async function joinByHash(client: TelegramClient, hash: string, state: JoinState): Promise<JoinedGroup> {
   // Already inside? CheckChatInvite answers without joining (no join action spent)
-  const before = await mtCall(client, new Api.messages.CheckChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
+  const before = await mtCall(client, new Api.messages.CheckChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS, floodSleepThreshold: 0 });
   if (before instanceof Api.ChatInviteAlready) {
     const entity = pickGroup([before.chat]);
     if (entity) return { entity, joinedNow: false };
@@ -61,13 +62,13 @@ async function joinByHash(client: TelegramClient, hash: string, state: JoinState
   }
   try {
     state.sent = true;
-    const updates = await mtCall(client, new Api.messages.ImportChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
+    const updates = await mtCall(client, new Api.messages.ImportChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS, floodSleepThreshold: 0 });
     const entity = pickGroup((updates as { chats?: Api.TypeChat[] }).chats);
     if (entity) return { entity, joinedNow: true };
   } catch (err) {
     if (tgError(err).code !== "USER_ALREADY_PARTICIPANT") throw err;
   }
-  const check = await mtCall(client, new Api.messages.CheckChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS });
+  const check = await mtCall(client, new Api.messages.CheckChatInvite({ hash }), { timeout: RPC_TIMEOUT_MS, floodSleepThreshold: 0 });
   if (check instanceof Api.ChatInviteAlready || check instanceof Api.ChatInvitePeek) {
     const entity = pickGroup([check.chat]);
     if (entity) return { entity, joinedNow: false };
@@ -76,7 +77,7 @@ async function joinByHash(client: TelegramClient, hash: string, state: JoinState
 }
 
 async function resolvePublicGroup(client: TelegramClient, username: string): Promise<GroupEntity> {
-  const resolved = await mtCall(client, new Api.contacts.ResolveUsername({ username }), { timeout: RPC_TIMEOUT_MS });
+  const resolved = await mtCall(client, new Api.contacts.ResolveUsername({ username }), { timeout: RPC_TIMEOUT_MS, floodSleepThreshold: 0 });
   if (resolved.peer instanceof Api.PeerUser) {
     throw codeError("LINK_INVALID", "The link points to a user, not a group");
   }
@@ -95,7 +96,7 @@ async function joinByUsername(client: TelegramClient, username: string, state: J
   if (blocked) throw codeError(blocked, "Only admins can add members to this group");
   try {
     state.sent = true;
-    const updates = await mtCall(client, new Api.channels.JoinChannel({ channel: entity }), { timeout: RPC_TIMEOUT_MS });
+    const updates = await mtCall(client, new Api.channels.JoinChannel({ channel: entity }), { timeout: RPC_TIMEOUT_MS, floodSleepThreshold: 0 });
     return { entity: pickGroup((updates as { chats?: Api.TypeChat[] }).chats) ?? entity, joinedNow: true };
   } catch (err) {
     if (tgError(err).code === "USER_ALREADY_PARTICIPANT") return { entity, joinedNow: false };
@@ -144,7 +145,7 @@ export async function joinWithRetries(client: TelegramClient, link: string, retr
 export async function findMemberGroup(client: TelegramClient, link: string): Promise<GroupEntity | null> {
   const parsed = parseGroupLink(link);
   if (parsed.hash) {
-    const check = await mtCall(client, new Api.messages.CheckChatInvite({ hash: parsed.hash }), { timeout: RPC_TIMEOUT_MS });
+    const check = await mtCall(client, new Api.messages.CheckChatInvite({ hash: parsed.hash }), { timeout: RPC_TIMEOUT_MS, floodSleepThreshold: 0 });
     return check instanceof Api.ChatInviteAlready ? pickGroup([check.chat]) : null;
   }
   if (parsed.username) {
@@ -164,4 +165,39 @@ export async function leaveGroup(client: TelegramClient, entity: GroupEntity) {
   } else {
     await mtCall(client, new Api.channels.LeaveChannel({ channel: entity }), { timeout: 15_000, floodSleepThreshold: 0 });
   }
+}
+
+/**
+ * Leave a group by its stored identity (no link needed — the link may have been
+ * revoked meanwhile). groupRef = channel:<id> / chat:<id>; a channel also needs
+ * this account's access hash.
+ */
+export async function leaveByRef(client: TelegramClient, groupRef: string, accessHash: string | null) {
+  const [type, rawId] = groupRef.split(":");
+  if (!rawId) throw codeError("LINK_INVALID", "Unknown group identity");
+  const id = bigInt(rawId);
+  if (type === "chat") {
+    await mtCall(client, new Api.messages.DeleteChatUser({ chatId: id, userId: new Api.InputUserSelf() }), {
+      timeout: 15_000,
+      floodSleepThreshold: 0,
+    });
+    return;
+  }
+  if (!accessHash) throw codeError("NO_ACCESS_HASH", "No stored access hash");
+  await mtCall(client, new Api.channels.LeaveChannel({ channel: new Api.InputChannel({ channelId: id, accessHash: bigInt(accessHash) }) }), {
+    timeout: 15_000,
+    floodSleepThreshold: 0,
+  });
+}
+
+/** The group with this Telegram id among the account's chats (old rows without an access hash). */
+export async function findGroupInDialogs(client: TelegramClient, groupRef: string): Promise<GroupEntity | null> {
+  const rawId = groupRef.split(":")[1];
+  if (!rawId) return null;
+  const dialogs = await client.getDialogs({ limit: 500 });
+  for (const d of dialogs) {
+    const e = d.entity;
+    if ((e instanceof Api.Channel || e instanceof Api.Chat) && e.id.toString() === rawId) return e;
+  }
+  return null;
 }
