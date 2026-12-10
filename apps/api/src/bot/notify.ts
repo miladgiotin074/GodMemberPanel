@@ -40,7 +40,8 @@ function enabled(ev: NotifyEvent, s: Settings) {
     case "ORDER_STALLED":
       return s.notifyOrderStalled;
     case "BREAKER_TRIPPED":
-      return s.notifyBreaker;
+      // The spam brakes were removed; old queued events are dropped
+      return false;
     case "ACCOUNTS_LOST":
       return s.notifyAccountsLost;
     case "POOL_LOW":

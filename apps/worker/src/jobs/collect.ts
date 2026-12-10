@@ -8,7 +8,7 @@
  * account leaves the group when the collection ends, fails or is stopped.
  */
 import bigInt from "big-integer";
-import { getPoolSnapshot, prisma, storeCollected, USABLE_ACCOUNT_STATUSES, type CollectCandidate } from "@gmp/db";
+import { getPoolSnapshot, joinedByUsBefore, markLeftEverywhere, prisma, storeCollected, USABLE_ACCOUNT_STATUSES, type CollectCandidate } from "@gmp/db";
 import {
   accountFailureStatus,
   ACCOUNT_JOB_NAMES,
@@ -266,6 +266,9 @@ async function runCollection(collectionId: string, jobSignal?: AbortSignal) {
     if (group.joinedNow) {
       await recordJoin(accountId, collectionId);
       joinedByUs = true;
+    } else if (!joinedByUs) {
+      // Left inside by an earlier order / collection of ours: leave it this time
+      joinedByUs = await joinedByUsBefore(prisma, accountId, { groupRef: groupRefOf(entity), groupKey: col.groupKey }, { collectionId });
     }
     await prisma.collection.updateMany({
       where: { id: collectionId },
@@ -413,6 +416,7 @@ async function runCollection(collectionId: string, jobSignal?: AbortSignal) {
       }
       if (out) {
         await prisma.collection.updateMany({ where: { id: collectionId }, data: { leftAt: new Date() } }).catch(() => undefined);
+        await markLeftEverywhere(prisma, accountId, { groupRef: groupRefOf(entity), groupKey: col.groupKey }).catch(() => undefined);
       } else {
         // Background leave job (retries for hours, works with the stored group identity)
         await leaveQueue

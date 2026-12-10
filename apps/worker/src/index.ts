@@ -18,7 +18,7 @@ import { processAccountHealth } from "./jobs/health";
 import { leaveBackoff, processLeaveGroup } from "./jobs/leave";
 import { processCollection } from "./jobs/collect";
 import { closeQueues, ordersQueue } from "./lib/queue";
-import { reconcileOrders, startMaintenance } from "./maintenance";
+import { reconcileOrders, releaseBrakeWaits, startMaintenance } from "./maintenance";
 import { runDataMigrations } from "./migrations";
 
 /** Jobs queued by older versions (one job per enqueue) — the reconciler gives each order one chain again. */
@@ -105,6 +105,7 @@ async function main() {
   });
 
   await removeLegacyOrderJobs().catch((err) => console.error("[worker] legacy job cleanup failed", err));
+  await releaseBrakeWaits().catch((err) => console.error("[worker] brake release failed", err));
   await reconcileOrders({ boot: true }).catch((err) => console.error("[worker] recovery failed", err));
   startMaintenance(orderWorker);
 

@@ -4,7 +4,6 @@ import type { MtAccount } from "../lib/teleproto";
 import type { getSettings } from "../lib/settings";
 import { redis } from "../lib/redis";
 import { TEMPORARY_REASONS } from "../lib/rate-limit";
-import { orderBreakerUntil, poolBreakerUntil } from "./breaker";
 
 export type Settings = Awaited<ReturnType<typeof getSettings>>;
 
@@ -145,7 +144,7 @@ export class RoundCtx {
 
   /**
    * Should the turns stop? In-memory first (abort signal, OrderStop); every
-   * 15 s also the order status and the breakers from the database / Redis,
+   * 15 s also the order status from the database,
    * because a control message may have been lost.
    */
   async shouldStop(): Promise<boolean> {
@@ -156,8 +155,6 @@ export class RoundCtx {
       const o = await prisma.order.findUnique({ where: { id: this.orderId }, select: { status: true } });
       if (!o) this.abort("delete");
       else if (!RUNNABLE_ORDER_STATUSES.includes(o.status as OrderStatus)) this.abort(o.status === "PAUSED" ? "pause" : "status");
-      else if (await poolBreakerUntil()) this.abort("pool-breaker");
-      else if (await orderBreakerUntil(this.orderId)) this.abort("breaker");
     } catch {
       /* database / Redis blip: keep going, the next request tells */
     }

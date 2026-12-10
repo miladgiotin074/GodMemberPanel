@@ -9,6 +9,8 @@ import {
   claimTarget,
   finalizeTarget,
   isTransientDbError,
+  joinedByUsBefore,
+  markLeftEverywhere,
   prisma,
   releaseTarget,
   releaseTurnClaims,
@@ -58,7 +60,6 @@ import {
   resolveTarget,
   type InviteOutcome,
 } from "./telegram";
-import { recordSpamSignal } from "./breaker";
 import { control } from "./control";
 import {
   faReason,
@@ -155,25 +156,6 @@ async function learnGroup(ctx: RoundCtx, entity: GroupEntity) {
   }
 }
 
-/** PEER_FLOOD / USER_RESTRICTED: count it; several accounts → the order (or the pool) waits. */
-async function spamSignal(ctx: RoundCtx, accountId: string) {
-  const trips = await recordSpamSignal(ctx.orderId, accountId, ctx.settings).catch(() => []);
-  for (const trip of trips) {
-    if (trip.scope === "order") {
-      ctx.abort("breaker");
-      await logOrder(
-        ctx.orderId,
-        `${trip.signals} اکانت پشت سر هم محدودیت اسپم گرفتند — سفارش تا ${faTime(trip.until, ctx.settings)} صبر می‌کند`,
-        "warn",
-      );
-    } else {
-      ctx.abort("pool-breaker");
-      await logOrder(ctx.orderId, `محدودیت اسپم در چند سفارش — کل استخر تا ${faTime(trip.until, ctx.settings)} صبر می‌کند`, "warn");
-    }
-    await notify({ type: "BREAKER_TRIPPED", scope: trip.scope, orderId: ctx.orderId, until: trip.until.toISOString(), signals: trip.signals });
-  }
-}
-
 async function leaveAfterTurn(
   ctx: RoundCtx,
   oa: OrderAccountRow,
@@ -205,6 +187,8 @@ async function leaveAfterTurn(
   if (out) {
     oa.leftAt = new Date();
     await prisma.orderAccount.updateMany({ where: { id: oa.id }, data: { leftAt: oa.leftAt } }).catch(() => undefined);
+    // Also closes memberships earlier orders / collections left open in this group
+    await markLeftEverywhere(prisma, accountId, { groupRef: groupRefOf(group.entity), groupKey: ctx.order.groupKey }).catch(() => undefined);
     await logOrder(ctx.orderId, `${label(oa.account)} از گروه خارج شد`);
   }
 }
@@ -441,8 +425,7 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
             await applyPeerFlood(account.id, outcome.errorCode);
             await skipAccount(oa.id, "COOLING", { lastError: outcome.errorCode });
             await logOrder(orderId, `${name} محدودیت اسپم گرفت (${outcome.errorCode}) — موقتاً کنار گذاشته شد`, "warn");
-            await spamSignal(ctx, account.id);
-            return processed;
+              return processed;
           case "ACCOUNT_DEAD":
             throw codeError(outcome.errorCode || "SESSION_DEAD", outcome.errorMessage || "dead");
           case "TRANSIENT": {
@@ -504,7 +487,6 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
       } else if (info.code === "PEER_FLOOD" || info.code === "USER_RESTRICTED") {
         await applyPeerFlood(account.id, info.code);
         await skipAccount(oa.id, "COOLING", { lastError: info.code });
-        await spamSignal(ctx, account.id);
       } else if (isTransientError(info)) {
         ctx.stats.networkFailures++;
         await skipAccount(oa.id, "NETWORK", { lastError: info.code });
@@ -517,8 +499,12 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
     }
 
     if (group.joinedNow) await recordJoin(account.id, orderId);
-    // Once this order made the account join, it stays "ours" (also after a leave that failed)
-    const joinedByUs = group.joinedNow || oa.joinedByUs;
+    // Once this order made the account join, it stays "ours" (also after a leave that failed).
+    // Inside already because an EARLIER order / collection of ours left it there? Ours too.
+    const joinedByUs =
+      group.joinedNow ||
+      oa.joinedByUs ||
+      (await joinedByUsBefore(prisma, account.id, { groupRef: groupRefOf(group.entity), groupKey: ctx.order.groupKey }, { orderId }));
     const joinedAt = wasMember && oa.joinedAt ? oa.joinedAt : new Date();
     await prisma.orderAccount.updateMany({
       where: { id: oa.id },
@@ -571,7 +557,6 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
           await applyPeerFlood(account.id, outcome.errorCode);
           await skipAccount(oa.id, "COOLING", { lastError: outcome.errorCode });
           await logOrder(orderId, `${name} محدودیت اسپم گرفت (${outcome.errorCode}) — موقتاً کنار گذاشته شد`, "warn");
-          await spamSignal(ctx, account.id);
           return processed;
         case "ACCOUNT_NO_RIGHTS": {
           await skipAccount(oa.id, `NO_INVITE_RIGHTS: ${outcome.errorCode}`, { lastError: outcome.errorCode });

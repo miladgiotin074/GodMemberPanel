@@ -1,5 +1,5 @@
 /**
- * One round of an order: check the gates (schedule, working hours, breakers,
+ * One round of an order: check the gates (schedule, working hours,
  * daily cap), pick the accounts, run their turns, then decide what happens next
  * (finish, next round, or wait with a reason the panel can show).
  *
@@ -39,7 +39,6 @@ import { redis } from "../lib/redis";
 import { notify, scheduleGroupLeave, scheduleOrderRun } from "../lib/queue";
 import { attachMoreAccounts, hasUsableAccounts, nextAccountAvailableAt } from "../lib/pool";
 import { runAccountTurn } from "./account-turn";
-import { orderBreakerUntil, poolBreakerUntil } from "./breaker";
 import { control } from "./control";
 import {
   faTime,
@@ -283,14 +282,6 @@ async function afterAbort(ctx: RoundCtx, reason: string) {
       return;
     case "db":
       return wait(ctx, "DB", new Date(Date.now() + 60_000), "خطای موقت پایگاه داده — یک دقیقه بعد دوباره");
-    case "breaker": {
-      const until = (await orderBreakerUntil(orderId)) ?? new Date(Date.now() + ctx.settings.breakerOrderCooldownMin * 60_000);
-      return wait(ctx, "BREAKER", until, null);
-    }
-    case "pool-breaker": {
-      const until = (await poolBreakerUntil()) ?? new Date(Date.now() + ctx.settings.breakerPoolCooldownMin * 60_000);
-      return wait(ctx, "POOL_BREAKER", until, null);
-    }
     case "daily-cap": {
       const cap = ctx.order.dailyAddCap ?? 0;
       const { until } = await dailyCapUntil(orderId, cap);
@@ -317,10 +308,6 @@ async function runRound(ctx: RoundCtx) {
     const at = nextLocalHour(order.activeFrom ?? 0, settings.timezone, now);
     return wait(ctx, "HOURS", at, `خارج از ساعت کاری سفارش — شروع دوباره ${faTime(at, settings)}`);
   }
-  const poolUntil = await poolBreakerUntil();
-  if (poolUntil) return wait(ctx, "POOL_BREAKER", poolUntil, `کل استخر به خاطر محدودیت اسپم تا ${faTime(poolUntil, settings)} صبر می‌کند`);
-  const orderUntil = await orderBreakerUntil(orderId);
-  if (orderUntil) return wait(ctx, "BREAKER", orderUntil, `سفارش به خاطر محدودیت اسپم تا ${faTime(orderUntil, settings)} صبر می‌کند`);
   if (order.dailyAddCap) {
     const { adds, until } = await dailyCapUntil(orderId, order.dailyAddCap);
     if (until) return wait(ctx, "DAILY_CAP", until, `سقف روزانه این سفارش پر است — ادامه از ${faTime(until, settings)}`);

@@ -1,5 +1,5 @@
-import { prisma } from "@gmp/db";
-import { accountFailureStatus, LOCK_KEYS, TG_ERROR_FA, tgError, type LeaveGroupJobPayload } from "@gmp/shared";
+import { markLeftEverywhere, prisma } from "@gmp/db";
+import { accountFailureStatus, groupKeyOf, LOCK_KEYS, TG_ERROR_FA, tgError, type LeaveGroupJobPayload } from "@gmp/shared";
 import { closeMtClient, connectAccount, createMtClient } from "../lib/teleproto";
 import { acquireAccountLock, releaseAccountLock, renewAccountLock } from "../lib/locks";
 import { redis } from "../lib/redis";
@@ -42,6 +42,8 @@ export async function processLeaveGroup({ accountId, orderId, groupLink, groupRe
   const markLeft = async () => {
     await prisma.orderAccount.updateMany({ where: { orderId, accountId }, data: { leftAt: new Date() } });
     await prisma.collection.updateMany({ where: { id: orderId, accountId }, data: { leftAt: new Date() } });
+    // Out of the group = out for every order / collection of ours in it
+    await markLeftEverywhere(prisma, accountId, { groupRef: order?.groupRef ?? groupRef ?? null, groupKey: groupKeyOf(groupLink) });
   };
   let client: Awaited<ReturnType<typeof createMtClient>> | null = null;
   try {

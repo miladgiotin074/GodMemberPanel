@@ -82,6 +82,8 @@ const FILTERS = [
   { id: "idle", label: "بی‌کار ۷ روز" },
   { id: "dead", label: "خراب" },
   { id: "disabled", label: "خاموش" },
+  { id: "foreign", label: "غیر ایرانی" },
+  { id: "no_phone", label: "بدون شماره" },
 ];
 
 const SORTS = [
@@ -149,6 +151,8 @@ function AccountsInner() {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<null | { kind: "delete" | "cleanup" | "bulk-delete" | "bulk-disable"; id?: string }>(null);
   const [bulkLabel, setBulkLabel] = useState<string | null>(null);
+  const [countryPlan, setCountryPlan] = useState<null | { keep: number; foreign: number; unknown: number }>(null);
+  const [includeUnknown, setIncludeUnknown] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
   const setParam = (updates: Record<string, string | null>) => {
@@ -339,6 +343,23 @@ function AccountsInner() {
               >
                 بررسی همه
               </Button>
+              {isSuper && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  loading={busy === "country-plan"}
+                  onClick={() => {
+                    setBusy("country-plan");
+                    setIncludeUnknown(false);
+                    api<{ keep: number; foreign: number; unknown: number }>("/api/accounts/delete-by-country", { method: "POST", body: { keepCountryCode: "98", dryRun: true } })
+                      .then(setCountryPlan)
+                      .catch((e) => toast(e instanceof Error ? e.message : "انجام نشد", "danger"))
+                      .finally(() => setBusy(null));
+                  }}
+                >
+                  حذف غیر ‎+۹۸
+                </Button>
+              )}
               {isSuper && deadCount > 0 && (
                 <Button size="sm" variant="danger" onClick={() => setConfirm({ kind: "cleanup" })}>
                   حذف {faNum(deadCount)} اکانت خراب
@@ -475,6 +496,46 @@ function AccountsInner() {
         </div>
       </Sheet>
 
+      <Dialog
+        open={countryPlan !== null}
+        title="حذف اکانت‌های غیر ‎+۹۸"
+        text={
+          countryPlan ? (
+            <div className="space-y-2">
+              <div>
+                {faNum(countryPlan.foreign)} اکانت با شماره غیر ‎+۹۸ حذف می‌شود. {faNum(countryPlan.keep)} اکانت ‎+۹۸ می‌ماند.
+              </div>
+              {countryPlan.unknown > 0 && (
+                <label className="flex items-start gap-2 text-[13px]">
+                  <input type="checkbox" checked={includeUnknown} onChange={(e) => setIncludeUnknown(e.target.checked)} className="mt-1 h-4 w-4 accent-[var(--accent)]" />
+                  <span>
+                    {faNum(countryPlan.unknown)} اکانت هنوز شماره ندارند (بررسی نشده‌اند). آن‌ها هم حذف شوند؟
+                  </span>
+                </label>
+              )}
+              <div className="text-[12px]">اکانت‌هایی که الان در حال کار یا وصل به سفارش جاری هستند نگه داشته می‌شوند. اکانت حذف‌شده با وارد کردن دوباره همان سشن برمی‌گردد.</div>
+            </div>
+          ) : (
+            ""
+          )
+        }
+        confirmLabel={countryPlan ? `حذف ${faNum(countryPlan.foreign + (includeUnknown ? countryPlan.unknown : 0))} اکانت` : "حذف"}
+        danger
+        busy={busy === "country"}
+        onClose={() => setCountryPlan(null)}
+        onConfirm={() =>
+          void run(
+            "country",
+            () =>
+              api<{ deleted: number; skipped: number }>("/api/accounts/delete-by-country", {
+                method: "POST",
+                body: { keepCountryCode: "98", includeUnknown },
+                timeoutMs: 120_000,
+              }),
+            (r) => `${faNum(r.deleted)} اکانت حذف شد${r.skipped ? ` · ${faNum(r.skipped)} اکانت مشغول یا در سفارش جاری بود و ماند` : ""}`,
+          ).then((r) => r !== null && setCountryPlan(null))
+        }
+      />
       <Dialog
         open={confirm?.kind === "delete"}
         title="حذف اکانت؟"

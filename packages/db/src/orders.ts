@@ -290,3 +290,40 @@ export async function pendingByKind(db: Db, orderId: string) {
   }
   return out;
 }
+
+type GroupIdentity = { groupRef: string | null; groupKey: string | null };
+
+function groupFilter(g: GroupIdentity) {
+  const or: Array<{ groupRef: string } | { groupKey: string }> = [];
+  if (g.groupRef) or.push({ groupRef: g.groupRef });
+  if (g.groupKey) or.push({ groupKey: g.groupKey });
+  return or;
+}
+
+/**
+ * Is the account inside this group because one of OUR earlier orders or
+ * collections put it there (and its leave was never confirmed)? Then the group
+ * is ours to leave too — only groups the account joined on its own are kept.
+ */
+export async function joinedByUsBefore(db: Db, accountId: string, group: GroupIdentity, exclude: { orderId?: string; collectionId?: string } = {}) {
+  const or = groupFilter(group);
+  if (!or.length) return false;
+  const [orders, collections] = await Promise.all([
+    db.orderAccount.count({
+      where: { accountId, joinedByUs: true, leftAt: null, ...(exclude.orderId ? { orderId: { not: exclude.orderId } } : {}), order: { OR: or } },
+    }),
+    db.collection.count({
+      where: { accountId, joinedByUs: true, leftAt: null, ...(exclude.collectionId ? { id: { not: exclude.collectionId } } : {}), OR: or },
+    }),
+  ]);
+  return orders + collections > 0;
+}
+
+/** The account is out of the group: close every open membership of ours in it (stops their leave jobs). */
+export async function markLeftEverywhere(db: Db, accountId: string, group: GroupIdentity) {
+  const or = groupFilter(group);
+  if (!or.length) return;
+  const leftAt = new Date();
+  await db.orderAccount.updateMany({ where: { accountId, leftAt: null, order: { OR: or } }, data: { leftAt } });
+  await db.collection.updateMany({ where: { accountId, leftAt: null, OR: or }, data: { leftAt } });
+}

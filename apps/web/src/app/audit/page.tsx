@@ -40,6 +40,7 @@ const ACTION_FA: Record<string, string> = {
   "account.label": "تغییر نام اکانت",
   "account.cleanup": "حذف اکانت‌های خراب",
   "account.health_all": "بررسی همه اکانت‌ها",
+  "account.delete_by_country": "حذف اکانت‌های غیر ایرانی",
   "settings.update": "تغییر تنظیمات",
   "admin.create": "افزودن ادمین",
   "admin.update": "تغییر ادمین",

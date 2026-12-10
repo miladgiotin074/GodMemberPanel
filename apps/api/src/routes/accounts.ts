@@ -9,6 +9,7 @@ import {
   LIVE_ORDER_STATUSES,
   LOCK_KEYS,
   MAX_IMPORT_ROWS,
+  toEnDigits,
 } from "@gmp/shared";
 import { parseSessionString, SessionFormatError, sessionKeyOf, type ParsedSession } from "@gmp/shared/session";
 import { enqueueAccountHealth } from "../lib/queue";
@@ -20,7 +21,9 @@ import { audit } from "../lib/audit";
 import { rateLimit } from "../lib/rate-limit";
 
 const ACCOUNT_STATUSES = ["ACTIVE", "COOLING", "FLOOD_WAIT", "BANNED", "DEAD_SESSION", "DISABLED"];
-const FILTERS = ["ready", "limit", "resting", "dead", "disabled", "never_checked", "idle", "in_order", "busy"] as const;
+const FILTERS = ["ready", "limit", "resting", "dead", "disabled", "never_checked", "idle", "in_order", "busy", "foreign", "no_phone"] as const;
+
+const phoneDigits = (phone: string | null | undefined) => (phone ?? "").replace(/\D/g, "");
 const SORTS = ["created", "last_used", "success_rate", "adds24h", "invites24h", "status"] as const;
 /** Imports bigger than this run in the background with progress */
 const SYNC_IMPORT_ROWS = 2_000;
@@ -297,7 +300,7 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
     const [base, snapshot, statusStats] = await Promise.all([
       prisma.account.findMany({
         where,
-        select: { id: true, createdAt: true, successCount: true, failCount: true, lastHealthAt: true, lastUsedAt: true, status: true },
+        select: { id: true, phone: true, createdAt: true, successCount: true, failCount: true, lastHealthAt: true, lastUsedAt: true, status: true },
       }),
       poolSnapshot(),
       prisma.account.groupBy({ by: ["status"], where: { deletedAt: null }, _count: true }),
@@ -334,6 +337,10 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
           return inOrder!.has(a.id);
         case "busy":
           return busy!.has(a.id);
+        case "foreign":
+          return Boolean(phoneDigits(a.phone)) && !phoneDigits(a.phone).startsWith(settings.defaultCountryCode || "98");
+        case "no_phone":
+          return !phoneDigits(a.phone);
       }
       return true;
     });
@@ -591,6 +598,30 @@ const accountRoutes: FastifyPluginAsync = async (app) => {
     const res = await softDelete(rows.map((r) => r.id));
     await audit(req, "account.cleanup", { type: "account" }, { deleted: res.deleted, skipped: res.skipped.length });
     return res;
+  });
+
+  /**
+   * Remove every account whose phone does not start with the given country code
+   * (super admins). dryRun only counts. Accounts with no known phone yet are
+   * removed only with includeUnknown. Busy accounts / accounts in a live order
+   * are kept and reported.
+   */
+  app.post("/delete-by-country", { preHandler: app.requireSuperAdmin }, async (req) => {
+    const body = (req.body || {}) as { keepCountryCode?: string; includeUnknown?: boolean; dryRun?: boolean };
+    const cc = toEnDigits(String(body.keepCountryCode ?? "98")).replace(/\D/g, "") || "98";
+    const rows = await prisma.account.findMany({ where: { deletedAt: null }, select: { id: true, phone: true } });
+    const foreign = rows.filter((r) => phoneDigits(r.phone) && !phoneDigits(r.phone).startsWith(cc)).map((r) => r.id);
+    const unknown = rows.filter((r) => !phoneDigits(r.phone)).map((r) => r.id);
+    const keep = rows.length - foreign.length - unknown.length;
+    if (body.dryRun) return { keepCountryCode: cc, keep, foreign: foreign.length, unknown: unknown.length };
+    const res = await softDelete([...foreign, ...(body.includeUnknown ? unknown : [])]);
+    await audit(req, "account.delete_by_country", { type: "account" }, {
+      keepCountryCode: cc,
+      deleted: res.deleted,
+      skipped: res.skipped.length,
+      includeUnknown: Boolean(body.includeUnknown),
+    });
+    return { keepCountryCode: cc, keep, deleted: res.deleted, skipped: res.skipped.length };
   });
 
   app.post("/bulk", async (req, reply) => {

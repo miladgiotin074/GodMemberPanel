@@ -60,6 +60,23 @@ export async function reconcileOrders(opts: { boot?: boolean } = {}) {
   return fixed;
 }
 
+/**
+ * The spam brakes (order / whole-pool stop) were removed: orders that were
+ * waiting on one continue right away instead of sleeping until its end.
+ */
+export async function releaseBrakeWaits() {
+  const rows = await prisma.order.findMany({
+    where: { status: { in: ["PENDING", "QUEUED", "RUNNING"] }, waitCode: { in: ["BREAKER", "POOL_BREAKER"] } },
+    select: { id: true, priority: true },
+  });
+  for (const o of rows) {
+    await prisma.order.updateMany({ where: { id: o.id }, data: { waitCode: null, waitUntil: null } });
+    await scheduleOrderRun(o.id, 1_000, o.priority);
+  }
+  await redis.del(LOCK_KEYS.breakerPool, LOCK_KEYS.breakerPoolUntil).catch(() => undefined);
+  if (rows.length) console.log(`[worker] ${rows.length} order(s) released from a spam-brake wait`);
+}
+
 /** Accounts still inside a group they joined for an order, not in a turn right now → leave. */
 async function sweepStrandedMemberships() {
   const settings = await getSettings();
