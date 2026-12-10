@@ -70,6 +70,7 @@ export const DEFAULT_RATE_LIMITS = {
   ...PACING_PRESETS.balanced,
   leaveDelayMs: 2000,
   parallelAccountsPerOrder: 5,
+  invitesPerTurn: 10,
   leaveAfterOrder: true,
   maxConcurrentAccountsGlobal: 20,
   maxAccountsPerOrder: 50,

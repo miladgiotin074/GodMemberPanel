@@ -116,5 +116,7 @@ export function accountsWantedFor(
   parallelOverride?: number | null,
 ) {
   const parallel = Math.max(1, Math.min(parallelOverride ?? settings.parallelAccountsPerOrder, settings.maxConcurrentAccountsGlobal));
-  return Math.max(1, Math.min(parallel, budget, Math.ceil(pending / perAccountCapacity(settings))));
+  // One turn = at most invitesPerTurn invites, then the account leaves
+  const perTurn = Math.max(1, Math.min(perAccountCapacity(settings), settings.invitesPerTurn));
+  return Math.max(1, Math.min(parallel, budget, Math.ceil(pending / perTurn)));
 }

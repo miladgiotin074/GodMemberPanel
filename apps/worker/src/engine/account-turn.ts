@@ -317,9 +317,166 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
       return 0;
     }
 
+    // ── look the users up BEFORE joining, so the account spends as little time as
+    //    possible inside the group. Up to N invites per turn (panel setting), then it leaves.
+    const turnCap = Math.max(1, Math.min(ctx.order.invitesPerTurn ?? settings.invitesPerTurn, pre.remaining));
+    type Ready = { target: ClaimedTarget; user: Api.User; contactImported: boolean; tgUserId: string };
+    const ready: Ready[] = [];
+    let streak = 0;
+    let delayMult = 1;
+    let floodSleeps = 0;
+    let reconnected = false;
+    let lookups = 0;
+
+    /** A final result: counted once (lease-guarded), published, remembered */
+    const record = async (target: ClaimedTarget, outcome: InviteOutcome, tgUserId: string | null) => {
+      const status = outcome.status as FinalStatus;
+      const counters = await finalizeTarget(prisma, {
+        orderId,
+        targetId: target.id,
+        token,
+        accountId: account.id,
+        status,
+        code: outcome.errorCode,
+        message: outcome.errorMessage,
+        tgUserId,
+        memory: { groupRef: ctx.order.groupRef, key: targetKey(target) },
+      });
+      if (!counters) {
+        await logOrder(orderId, `نتیجه ${target.value} ثبت نشد — این هدف دیگر در اختیار این اکانت نبود`, "warn");
+      } else {
+        processed++;
+        await publishProgress(orderId, { counters });
+      }
+      await prisma.orderAccount.updateMany({
+        where: { id: oa.id },
+        data: { inviteCount: { increment: 1 }, ...(status === "SUCCESS" ? { addCount: { increment: 1 } } : {}), failStreak: 0 },
+      });
+      if (!outcome.sent) await prisma.account.updateMany({ where: { id: account.id }, data: { lastUsedAt: new Date() } });
+      if (status === "SUCCESS" && ctx.addsLeft != null) {
+        ctx.addsLeft--;
+        if (ctx.addsLeft <= 0) ctx.abort("daily-cap");
+      }
+    };
+
+    /** Unknown failure: the target goes back (one attempt used); 3 in a row rest the account */
+    const unknownFailure = async (target: ClaimedTarget, outcome: InviteOutcome) => {
+      const fate = await release(target, { burn: true, code: outcome.errorCode, message: outcome.errorMessage });
+      if (fate === "failed") processed++;
+      streak++;
+      if (streak < MAX_ACCOUNT_STREAK) return false;
+      const restUntil = new Date(Date.now() + STREAK_REST_MIN * 60_000);
+      await prisma.orderAccount.updateMany({
+        where: { id: oa.id },
+        data: { restUntil, failStreak: streak, lastError: (outcome.errorCode ?? "").slice(0, 300) },
+      });
+      await logOrder(
+        orderId,
+        `${name}: ${streak} خطای پیاپی (${outcome.errorCode}) — تا ${faTime(restUntil, settings)} در این سفارش استراحت`.slice(0, 400),
+        "warn",
+      );
+      return true;
+    };
+
+    /** One fresh connection before giving up the turn (avoids a leave + rejoin) */
+    const reconnect = async () => {
+      if (reconnected || signal.aborted) return false;
+      reconnected = true;
+      try {
+        await tg.close(client);
+        client = tg.create(account, settings);
+        await tg.connect(client, CONNECT_TIMEOUT_MS);
+        await logOrder(orderId, `ارتباط ${name} قطع و دوباره وصل شد`, "warn");
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    while (held && ready.length < turnCap && lookups < turnCap * 3) {
+      if (signal.aborted || (await ctx.shouldStop())) break;
+      const target: ClaimedTarget = held;
+      lookups++;
+      let outcome: InviteOutcome | null = null;
+      try {
+        const resolved = await tg.resolve(client, target.value, target.kind);
+        if (resolved.kind === "user") {
+          if (resolved.contactImported) await recordContactImport(account.id, orderId);
+          ready.push({ target, user: resolved.user, contactImported: resolved.contactImported, tgUserId: resolved.user.id.toString() });
+          held = null;
+        } else if (resolved.kind === "contact_limit") {
+          const until = await applyContactBlock(account.id);
+          phones = false;
+          await logOrder(orderId, `${name} به سقف افزودن شماره رسید — تا ${faTime(until, settings)} فقط یوزرنیم`, "warn");
+          await release(target);
+          held = null;
+        } else {
+          // Settled without ever entering the group
+          await record(target, { status: "INVALID", errorCode: resolved.code, errorMessage: resolved.message }, null);
+          held = null;
+          streak = 0;
+        }
+      } catch (err) {
+        if (isTransientDbError(err)) throw err;
+        outcome = classifyInviteError(err);
+      }
+
+      if (outcome) {
+        switch (outcome.status) {
+          case "ACCOUNT_FLOOD": {
+            const secs = outcome.seconds ?? 60;
+            if (secs <= settings.floodSleepThresholdSec && floodSleeps < MAX_IN_TURN_FLOOD_SLEEPS) {
+              floodSleeps++;
+              delayMult = Math.min(MAX_DELAY_MULT, delayMult * 2);
+              await logOrder(orderId, `${name}: محدودیت زمانی ${secs} ثانیه — صبر و ادامه با سرعت کمتر`, "warn");
+              await sleep((secs + 1) * 1000, signal);
+              continue; // same target
+            }
+            const until = await applyFloodWait(account.id, secs);
+            await skipAccount(oa.id, "FLOOD_WAIT", { lastError: `FLOOD_WAIT_${secs}` });
+            await logOrder(orderId, `${name} فلود شد (${secs} ثانیه) — تا ${faTime(until, settings)} استراحت`, "warn");
+            return processed;
+          }
+          case "ACCOUNT_PEER_FLOOD":
+            await applyPeerFlood(account.id, outcome.errorCode);
+            await skipAccount(oa.id, "COOLING", { lastError: outcome.errorCode });
+            await logOrder(orderId, `${name} محدودیت اسپم گرفت (${outcome.errorCode}) — موقتاً کنار گذاشته شد`, "warn");
+            await spamSignal(ctx, account.id);
+            return processed;
+          case "ACCOUNT_DEAD":
+            throw codeError(outcome.errorCode || "SESSION_DEAD", outcome.errorMessage || "dead");
+          case "TRANSIENT": {
+            if (await reconnect()) continue; // same target
+            const fate = await release(target, { transient: true, code: outcome.errorCode, message: outcome.errorMessage });
+            held = null;
+            if (fate === "failed") processed++;
+            ctx.stats.networkFailures++;
+            await skipAccount(oa.id, "NETWORK", { lastError: outcome.errorCode });
+            await logOrder(orderId, `قطعی ارتباط ${name}: ${outcome.errorMessage ?? outcome.errorCode}`.slice(0, 400), "warn");
+            return processed;
+          }
+          case "INVALID":
+          case "PRIVACY":
+            await record(target, outcome, null);
+            held = null;
+            break;
+          default:
+            held = null;
+            if (await unknownFailure(target, outcome)) return processed;
+        }
+      }
+
+      if (ready.length >= turnCap || signal.aborted) break;
+      held = await claimTarget(prisma, orderId, token, { phones });
+      if (held) await sleep(randomBetween(600, 1800) * delayMult, signal);
+    }
+
+    // Nobody left to invite: the account never enters the group
+    if (!ready.length || signal.aborted || (await ctx.shouldStop())) return processed;
+
     // ── join the group (or confirm membership)
     if (!wasMember) await sleep(settings.joinDelayMs, signal);
-    if (signal.aborted || (await ctx.shouldStop())) return 0;
+    if (signal.aborted || (await ctx.shouldStop())) return processed;
     try {
       group = await tg.join(client, ctx.order.groupLink, settings.maxJoinRetries);
     } catch (err) {
@@ -356,7 +513,7 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
         await skipAccount(oa.id, `JOIN_FAILED: ${info.code}`, { lastError: info.code });
       }
       await logOrder(orderId, `عضویت ${name} در گروه ناموفق بود — ${faReason(info)}`, "warn");
-      return 0;
+      return processed;
     }
 
     if (group.joinedNow) await recordJoin(account.id, orderId);
@@ -378,40 +535,15 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
     const blocked = inviteBlockReason(group.entity);
     if (blocked) throw new OrderStop("rights", TG_ERROR_FA[blocked] ?? blocked);
 
-    // ── invite loop
-    let streak = 0;
-    let delayMult = 1;
-    let floodSleeps = 0;
-    let reconnected = false;
-    while (held) {
+    // ── invite the looked-up users one by one, then leave (finally)
+    for (let i = 0; i < ready.length; i++) {
+      const item = ready[i];
+      held = item.target; // given back if the turn stops here
+      if (i > 0) await sleep(randomBetween(settings.inviteDelayMinMs, settings.inviteDelayMaxMs) * delayMult, signal);
       if (signal.aborted || (await ctx.shouldStop())) break;
-      const target: ClaimedTarget = held;
 
-      let outcome: InviteOutcome;
-      let contactUser: Api.User | null = null;
-      let tgUserId: string | null = null;
-      try {
-        const resolved = await tg.resolve(client, target.value, target.kind);
-        if (resolved.kind === "user") {
-          tgUserId = resolved.user.id.toString();
-          if (resolved.contactImported) {
-            contactUser = resolved.user;
-            await recordContactImport(account.id, orderId);
-          }
-          // A short, human-like gap between looking the user up and adding them
-          await sleep(randomBetween(400, 1500) * delayMult, signal);
-          outcome = signal.aborted ? { status: "TRANSIENT", errorCode: "ABORTED" } : await tg.invite(client, group.entity, resolved.user);
-        } else if (resolved.kind === "contact_limit") {
-          outcome = { status: "CONTACT_LIMIT", errorCode: "CONTACT_LIMIT" };
-        } else {
-          outcome = { status: "INVALID", errorCode: resolved.code, errorMessage: resolved.message };
-        }
-      } catch (err) {
-        if (isTransientDbError(err)) throw err;
-        outcome = classifyInviteError(err);
-      }
-      if (contactUser) await tg.forget(client, contactUser);
-      if (outcome.errorCode === "ABORTED") break; // finally gives the target back
+      const outcome = await tg.invite(client, group.entity, item.user);
+      if (item.contactImported && outcome.status !== "ACCOUNT_FLOOD" && outcome.status !== "TRANSIENT") await tg.forget(client, item.user);
       if (outcome.sent) {
         // Counted whatever happens to the result: the request reached Telegram
         await recordInviteSent(account.id, orderId, { added: outcome.status === "SUCCESS", failed: outcome.status === "FAILED" }).catch(
@@ -419,7 +551,6 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
         );
       }
 
-      // Account-level outcomes: the account stops, the target goes back to the queue (finally releases `held`)
       switch (outcome.status) {
         case "ACCOUNT_FLOOD": {
           const secs = outcome.seconds ?? 60;
@@ -428,7 +559,8 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
             delayMult = Math.min(MAX_DELAY_MULT, delayMult * 2);
             await logOrder(orderId, `${name}: محدودیت زمانی ${secs} ثانیه — صبر و ادامه با سرعت کمتر`, "warn");
             await sleep((secs + 1) * 1000, signal);
-            continue; // same target, no attempt used
+            i--; // same user again
+            continue;
           }
           const until = await applyFloodWait(account.id, secs);
           await skipAccount(oa.id, "FLOOD_WAIT", { lastError: `FLOOD_WAIT_${secs}` });
@@ -441,18 +573,6 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
           await logOrder(orderId, `${name} محدودیت اسپم گرفت (${outcome.errorCode}) — موقتاً کنار گذاشته شد`, "warn");
           await spamSignal(ctx, account.id);
           return processed;
-        case "CONTACT_LIMIT": {
-          const until = await applyContactBlock(account.id);
-          phones = false;
-          await logOrder(orderId, `${name} به سقف افزودن شماره رسید — تا ${faTime(until, settings)} فقط یوزرنیم`, "warn");
-          await release(target);
-          held = await claimTarget(prisma, orderId, token, { phones: false });
-          if (!held) {
-            await skipAccount(oa.id, "CONTACT_LIMIT");
-            return processed;
-          }
-          continue;
-        }
         case "ACCOUNT_NO_RIGHTS": {
           await skipAccount(oa.id, `NO_INVITE_RIGHTS: ${outcome.errorCode}`, { lastError: outcome.errorCode });
           await logOrder(
@@ -462,9 +582,7 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
           );
           if (outcome.errorCode === "CHAT_ADMIN_REQUIRED") {
             // Several accounts told the same thing → it is the group, not the account
-            const hits = await prisma.orderAccount.count({
-              where: { orderId, skipReason: "NO_INVITE_RIGHTS: CHAT_ADMIN_REQUIRED" },
-            });
+            const hits = await prisma.orderAccount.count({ where: { orderId, skipReason: "NO_INVITE_RIGHTS: CHAT_ADMIN_REQUIRED" } });
             if (hits >= ADMIN_ONLY_ACCOUNTS_TO_STOP) throw new OrderStop("rights", TG_ERROR_FA.INVITE_ADMIN_ONLY);
           }
           return processed;
@@ -474,20 +592,12 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
         case "ACCOUNT_DEAD":
           throw codeError(outcome.errorCode || "SESSION_DEAD", outcome.errorMessage || "dead");
         case "TRANSIENT": {
-          if (!reconnected && !signal.aborted) {
-            // One fresh connection before giving up the turn (avoids a leave + rejoin)
-            reconnected = true;
-            try {
-              await tg.close(client);
-              client = tg.create(account, settings);
-              await tg.connect(client, CONNECT_TIMEOUT_MS);
-              await logOrder(orderId, `ارتباط ${name} قطع و دوباره وصل شد`, "warn");
-              continue; // same target
-            } catch {
-              /* give up below */
-            }
+          // The looked-up user stays valid on a fresh connection of the same account
+          if (await reconnect()) {
+            i--;
+            continue;
           }
-          const fate = await release(target, { transient: true, code: outcome.errorCode, message: outcome.errorMessage });
+          const fate = await release(item.target, { transient: true, code: outcome.errorCode, message: outcome.errorMessage });
           held = null;
           if (fate === "failed") processed++;
           ctx.stats.networkFailures++;
@@ -495,80 +605,18 @@ export async function runAccountTurn(ctx: RoundCtx, oa: OrderAccountRow): Promis
           await logOrder(orderId, `قطعی ارتباط ${name}: ${outcome.errorMessage ?? outcome.errorCode}`.slice(0, 400), "warn");
           return processed;
         }
-        case "FAILED": {
-          // No result for this target: try it again later (maybe with another account)
-          const fate = await release(target, { burn: true, code: outcome.errorCode, message: outcome.errorMessage });
+        case "FAILED":
           held = null;
-          if (fate === "failed") processed++;
-          streak++;
-          if (streak >= MAX_ACCOUNT_STREAK) {
-            const restUntil = new Date(Date.now() + STREAK_REST_MIN * 60_000);
-            await prisma.orderAccount.updateMany({
-              where: { id: oa.id },
-              data: { restUntil, failStreak: streak, lastError: (outcome.errorCode ?? "").slice(0, 300) },
-            });
-            await logOrder(
-              orderId,
-              `${name}: ${streak} خطای پیاپی (${outcome.errorCode}) — تا ${faTime(restUntil, settings)} در این سفارش استراحت`.slice(0, 400),
-              "warn",
-            );
-            return processed;
-          }
+          if (await unknownFailure(item.target, outcome)) return processed;
           break;
-        }
-        default: {
-          const status = outcome.status as FinalStatus;
+        default:
           streak = 0;
-          const counters = await finalizeTarget(prisma, {
-            orderId,
-            targetId: target.id,
-            token,
-            accountId: account.id,
-            status,
-            code: outcome.errorCode,
-            message: outcome.errorMessage,
-            tgUserId,
-            memory: { groupRef: ctx.order.groupRef, key: targetKey(target) },
-          });
+          await record(item.target, outcome, item.tgUserId);
           held = null;
-          if (!counters) {
-            await logOrder(orderId, `نتیجه ${target.value} ثبت نشد — این هدف دیگر در اختیار این اکانت نبود`, "warn");
-          } else {
-            processed++;
-            await publishProgress(orderId, { counters });
-          }
-          await prisma.orderAccount.updateMany({
-            where: { id: oa.id },
-            data: { inviteCount: { increment: 1 }, ...(status === "SUCCESS" ? { addCount: { increment: 1 } } : {}), failStreak: 0 },
-          });
-          if (!outcome.sent) await prisma.account.updateMany({ where: { id: account.id }, data: { lastUsedAt: new Date() } });
-          if (status === "SUCCESS" && ctx.addsLeft != null) {
-            ctx.addsLeft--;
-            if (ctx.addsLeft <= 0) ctx.abort("daily-cap");
-          }
-        }
       }
-
-      // ── next target, if this account may keep going
-      const quota = await canAccountInvite(account.id);
-      if (!quota.ok) {
-        await skipAccount(oa.id, quota.reason);
-        if (quota.quota) {
-          await logOrder(
-            orderId,
-            `${name} به ${QUOTA_FA[quota.quota]} رسید${quota.until ? ` — دوباره از ${faTime(quota.until, settings)}` : ""}`,
-          );
-        }
-        break;
-      }
-      phones = phones && quota.phones;
-      if (signal.aborted || (await ctx.shouldStop())) break;
-      // Claim first: when nothing is left the account is done at once, no idle pause
-      held = await claimTarget(prisma, orderId, token, { phones });
-      if (!held) break;
-      await sleep(randomBetween(settings.inviteDelayMinMs, settings.inviteDelayMaxMs) * delayMult, signal);
     }
 
+    if (ready.length >= turnCap) await logOrder(orderId, `${name} به سقف ${turnCap} دعوت در هر نوبت رسید — خروج از گروه`);
     return processed;
   } catch (err) {
     if (err instanceof OrderStop) {

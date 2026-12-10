@@ -24,6 +24,7 @@ export const NUMBER_RULES = {
   maxJoinsPerAccount24h: { min: 1, max: 200, int: true },
   maxContactImportsPerAccount24h: { min: 0, max: 500, int: true },
   parallelAccountsPerOrder: { min: 1, max: 100, int: true },
+  invitesPerTurn: { min: 1, max: 200, int: true },
   maxConcurrentAccountsGlobal: { min: 1, max: 1_000, int: true },
   maxAccountsPerOrder: { min: 1, max: 10_000, int: true },
   orderConcurrency: { min: 1, max: 100, int: true },

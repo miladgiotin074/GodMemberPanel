@@ -34,6 +34,7 @@ export const ORDER_SELECT = {
   priority: true,
   maxAccounts: true,
   parallelAccounts: true,
+  invitesPerTurn: true,
   dailyAddCap: true,
   activeFrom: true,
   activeTo: true,
@@ -55,6 +56,7 @@ export type OrderRow = {
   priority: number;
   maxAccounts: number | null;
   parallelAccounts: number | null;
+  invitesPerTurn: number | null;
   dailyAddCap: number | null;
   activeFrom: number | null;
   activeTo: number | null;

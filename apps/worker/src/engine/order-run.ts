@@ -345,7 +345,8 @@ async function runRound(ctx: RoundCtx) {
 
   // ── how many accounts should work at once: as few as the workload needs
   const budget = Math.min(order.maxAccounts || settings.maxAccountsPerOrder, settings.maxAccountsPerOrder);
-  const capacity = perAccountCapacity(settings);
+  // One turn = at most invitesPerTurn invites, then the account leaves
+  const capacity = Math.max(1, Math.min(perAccountCapacity(settings), order.invitesPerTurn ?? settings.invitesPerTurn));
   const parallelCap = Math.max(1, Math.min(order.parallelAccounts ?? settings.parallelAccountsPerOrder, settings.maxConcurrentAccountsGlobal));
   const wanted = Math.max(1, Math.min(parallelCap, Math.ceil(pending.total / capacity)));
 

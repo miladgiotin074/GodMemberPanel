@@ -71,6 +71,7 @@ type OrderDetail = {
     scheduledAt: string | null;
     maxAccounts: number | null;
     parallelAccounts: number | null;
+    invitesPerTurn: number | null;
     dailyAddCap: number | null;
     activeFrom: number | null;
     activeTo: number | null;
@@ -431,6 +432,7 @@ export default function OrderDetailPage() {
           {live && <span>{faNum(activeAccounts)} اکانت در گروه</span>}
           {order.addsPerHour > 0 && <span>{faNum(order.addsPerHour)} ادد در ساعت گذشته</span>}
           {order.dailyAddCap && <span>سقف روزانه {faNum(order.dailyAddCap)}</span>}
+          {order.invitesPerTurn && <span>{faNum(order.invitesPerTurn)} دعوت در هر نوبت</span>}
           {order.activeFrom != null && order.activeTo != null && (
             <span>
               ساعت کاری {faNum(order.activeFrom)} تا {faNum(order.activeTo)}
@@ -694,7 +696,7 @@ function HourOptions() {
 const selectCls = "h-12 w-full rounded-2xl bg-[var(--surface-2)] px-3 text-[15px] text-[var(--text)] outline-none focus:ring-2 focus:ring-[var(--accent)]";
 
 function EditSheet({ open, order, onClose, onSaved }: { open: boolean; order: OrderDetail["order"]; onClose: () => void; onSaved: () => void }) {
-  const [form, setForm] = useState({ title: "", priority: "2", scheduleAt: "", parallel: "", cap: "", max: "", from: "", to: "" });
+  const [form, setForm] = useState({ title: "", priority: "2", scheduleAt: "", parallel: "", perTurn: "", cap: "", max: "", from: "", to: "" });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -705,6 +707,7 @@ function EditSheet({ open, order, onClose, onSaved }: { open: boolean; order: Or
       priority: String(order.priority ?? 2),
       scheduleAt: order.status === "SCHEDULED" ? toLocalInput(order.scheduledAt) : "",
       parallel: order.parallelAccounts ? String(order.parallelAccounts) : "",
+      perTurn: order.invitesPerTurn ? String(order.invitesPerTurn) : "",
       cap: order.dailyAddCap ? String(order.dailyAddCap) : "",
       max: order.maxAccounts ? String(order.maxAccounts) : "",
       from: order.activeFrom != null ? String(order.activeFrom) : "",
@@ -730,6 +733,7 @@ function EditSheet({ open, order, onClose, onSaved }: { open: boolean; order: Or
         title: form.title.trim(),
         priority: Number(form.priority),
         parallelAccounts: num(form.parallel),
+        invitesPerTurn: num(form.perTurn),
         dailyAddCap: num(form.cap),
         activeFrom: form.from ? Number(form.from) : null,
         activeTo: form.to ? Number(form.to) : null,
@@ -785,6 +789,9 @@ function EditSheet({ open, order, onClose, onSaved }: { open: boolean; order: Or
             </select>
           </Field>
         </div>
+        <Field label="دعوت هر اکانت در هر نوبت" htmlFor="e-turn" hint="بعد از این تعداد دعوت اکانت از گروه خارج می‌شود؛ خالی = تنظیمات" error={errors.invitesPerTurn}>
+          <Input id="e-turn" inputMode="numeric" value={form.perTurn} onChange={(e) => setForm({ ...form, perTurn: e.target.value })} placeholder="پیش‌فرض" dir="ltr" />
+        </Field>
         <div className="grid grid-cols-3 gap-2">
           <Field label="اکانت هم‌زمان" htmlFor="e-par" error={errors.parallelAccounts}>
             <Input id="e-par" inputMode="numeric" value={form.parallel} onChange={(e) => setForm({ ...form, parallel: e.target.value })} placeholder="پیش‌فرض" dir="ltr" />

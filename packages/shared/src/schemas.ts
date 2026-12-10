@@ -40,6 +40,7 @@ const orderOptions = {
   /** ISO date; null clears the schedule */
   scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
   parallelAccounts: intIn(1, 100).nullable().optional(),
+  invitesPerTurn: intIn(1, 200).nullable().optional(),
   dailyAddCap: intIn(1, 100_000).nullable().optional(),
   activeFrom: intIn(0, 23).nullable().optional(),
   activeTo: intIn(0, 23).nullable().optional(),

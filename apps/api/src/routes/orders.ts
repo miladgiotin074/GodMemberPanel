@@ -425,6 +425,7 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
             totalTargets: targets.length,
             maxAccounts,
             parallelAccounts: data.parallelAccounts ?? null,
+            invitesPerTurn: data.invitesPerTurn ?? null,
             dailyAddCap: data.dailyAddCap ?? null,
             activeFrom: data.activeFrom ?? null,
             activeTo: data.activeTo ?? null,
@@ -509,6 +510,7 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
     if (d.priority !== undefined) data.priority = d.priority;
     if (d.maxAccounts !== undefined) data.maxAccounts = Math.min(d.maxAccounts, settings.maxAccountsPerOrder);
     if (d.parallelAccounts !== undefined) data.parallelAccounts = d.parallelAccounts;
+    if (d.invitesPerTurn !== undefined) data.invitesPerTurn = d.invitesPerTurn;
     if (d.dailyAddCap !== undefined) data.dailyAddCap = d.dailyAddCap;
     if (d.activeFrom !== undefined) data.activeFrom = d.activeFrom;
     if (d.activeTo !== undefined) data.activeTo = d.activeTo;
@@ -610,6 +612,7 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
             priority: src.priority,
             maxAccounts: src.maxAccounts,
             parallelAccounts: src.parallelAccounts,
+            invitesPerTurn: src.invitesPerTurn,
             dailyAddCap: src.dailyAddCap,
             activeFrom: src.activeFrom,
             activeTo: src.activeTo,

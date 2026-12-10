@@ -20,6 +20,7 @@ type Options = {
   priority: "1" | "2" | "3";
   scheduleAt: string;
   parallelAccounts: string;
+  invitesPerTurn: string;
   dailyAddCap: string;
   activeFrom: string;
   activeTo: string;
@@ -33,6 +34,7 @@ const EMPTY: Options = {
   priority: "2",
   scheduleAt: "",
   parallelAccounts: "",
+  invitesPerTurn: "",
   dailyAddCap: "",
   activeFrom: "",
   activeTo: "",
@@ -122,7 +124,7 @@ function NewOrder() {
     setOpts(d.options);
     if (textRef.current) textRef.current.value = d.text;
     setTextVersion((v) => v + 1);
-    if (d.options.scheduleAt || d.options.parallelAccounts || d.options.dailyAddCap || d.options.activeFrom) setAdvanced(true);
+    if (d.options.scheduleAt || d.options.parallelAccounts || d.options.invitesPerTurn || d.options.dailyAddCap || d.options.activeFrom) setAdvanced(true);
   }, []);
 
   // Parse off the typing path: the textarea is uncontrolled, parsing waits for a pause
@@ -256,6 +258,7 @@ function NewOrder() {
           priority: Number(opts.priority),
           scheduledAt: scheduledAt || undefined,
           parallelAccounts: optNum(opts.parallelAccounts),
+          invitesPerTurn: optNum(opts.invitesPerTurn),
           dailyAddCap: optNum(opts.dailyAddCap),
           activeFrom: opts.activeFrom ? Number(opts.activeFrom) : undefined,
           activeTo: opts.activeTo ? Number(opts.activeTo) : undefined,
@@ -481,6 +484,9 @@ function NewOrder() {
                 <Input id="dailyAddCap" inputMode="numeric" value={opts.dailyAddCap} onChange={(e) => set("dailyAddCap")(e.target.value)} placeholder="بدون سقف" dir="ltr" />
               </Field>
             </div>
+            <Field label="دعوت هر اکانت در هر نوبت" htmlFor="invitesPerTurn" hint="بعد از این تعداد دعوت، اکانت از گروه خارج می‌شود. خالی = تنظیمات" error={fieldErrors.invitesPerTurn}>
+              <Input id="invitesPerTurn" inputMode="numeric" value={opts.invitesPerTurn} onChange={(e) => set("invitesPerTurn")(e.target.value)} placeholder="پیش‌فرض" dir="ltr" />
+            </Field>
             <Field label="حداکثر اکانت برای این سفارش" htmlFor="maxAccounts" hint="خالی = مقدار پیش‌فرض تنظیمات" error={fieldErrors.maxAccounts}>
               <Input id="maxAccounts" inputMode="numeric" value={opts.maxAccounts} onChange={(e) => set("maxAccounts")(e.target.value)} placeholder="پیش‌فرض" dir="ltr" />
             </Field>

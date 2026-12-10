@@ -72,6 +72,12 @@ const groups: Array<{ id: string; title: string; hint?: string; fields: FieldDef
     id: "run",
     title: "اجرای سفارش",
     fields: [
+      {
+        key: "invitesPerTurn",
+        label: "دعوت هر اکانت در هر نوبت",
+        type: "number",
+        hint: "هر اکانت کاربرهایش را قبل از عضویت پیدا می‌کند، عضو می‌شود، حداکثر همین تعداد دعوت (موفق یا ناموفق) می‌فرستد و بلافاصله از گروه خارج می‌شود. نوبت بعد را اکانت دیگری می‌گیرد.",
+      },
       { key: "parallelAccountsPerOrder", label: "حداکثر اکانت هم‌زمان روی یک سفارش", type: "number", hint: "فقط به اندازه نیاز استفاده می‌شود؛ اکانت تا هدفی نگیرد وارد گروه نمی‌شود." },
       { key: "maxAccountsPerOrder", label: "حداکثر کل اکانت‌های یک سفارش", type: "number" },
       { key: "maxConcurrentAccountsGlobal", label: "حداکثر اکانت متصل هم‌زمان (کل سیستم)", type: "number", hint: "سقف واقعی اتصال‌های هم‌زمان به تلگرام." },

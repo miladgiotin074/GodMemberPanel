@@ -93,6 +93,8 @@ model Settings {
   maxContactImportsPerAccount24h Int   @default(30)
   /// Accounts working on one order at the same time
   parallelAccountsPerOrder    Int      @default(5)
+  /// Invite requests one account sends per turn; then it leaves the group
+  invitesPerTurn              Int      @default(10)
   /// Leave the group once the order no longer needs the account
   leaveAfterOrder             Boolean  @default(true)
   maxConcurrentAccountsGlobal Int      @default(20)
@@ -210,6 +212,8 @@ model Order {
   maxAccounts      Int?
   // Per-order overrides (null = panel setting)
   parallelAccounts Int?
+  /// Invites per account turn (null = panel setting)
+  invitesPerTurn   Int?
   dailyAddCap      Int?
   /// Working hours in the panel time zone, [activeFrom, activeTo)
   activeFrom       Int?
